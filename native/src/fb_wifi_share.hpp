@@ -1,0 +1,66 @@
+#pragma once
+// FilmBox Native — token-protected LAN Wi-Fi HTTP gallery server + on-screen QR overlay.
+// Streams files in 64 KB chunks (never loads MP4s into RAM) and enforces strict path containment.
+
+#include "fb_canvas.hpp"
+#include "fb_qr.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <thread>
+
+namespace fb {
+
+// Best-effort LAN IPv4 address (UDP connect to 10.255.255.255:1 sends zero packets).
+std::string detect_lan_ip();
+
+class WifiShareServer {
+public:
+    WifiShareServer(const std::filesystem::path &media_root,
+                    uint16_t port = 8765,
+                    std::filesystem::path user_luts_dir = {});
+    ~WifiShareServer();
+
+    WifiShareServer(const WifiShareServer &) = delete;
+    WifiShareServer &operator=(const WifiShareServer &) = delete;
+
+    bool start(std::string *err_out = nullptr);
+    void stop() noexcept;
+
+    bool running() const noexcept { return running_.load(); }
+    bool consume_luts_changed() noexcept { return luts_changed_.exchange(false); }
+    uint16_t port() const noexcept { return bound_port_; }
+    const std::string &token() const noexcept { return token_; }
+    const std::string &url() const noexcept { return url_; }
+    const std::string &host_port() const noexcept { return host_port_; }
+    const std::string &error() const noexcept { return error_; }
+    const QrCode &qr() const noexcept { return qr_; }
+
+    // Draw crisp pixel-art QR + URL + instructions onto 320x170 RGB565 Canvas.
+    void draw_overlay(Canvas &c) const;
+
+private:
+    void serve_loop();
+    void handle_client(int client_fd);
+    bool token_valid(const std::string &candidate) const noexcept;
+
+    std::filesystem::path root_;
+    std::filesystem::path canonical_root_;
+    std::filesystem::path user_luts_dir_;
+    uint16_t requested_port_ = 8765;
+    uint16_t bound_port_ = 0;
+    std::string token_;
+    std::string url_;
+    std::string host_port_;
+    std::string error_;
+    QrCode qr_;
+
+    int listen_fd_ = -1;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> luts_changed_{false};
+    std::thread thread_;
+};
+
+}  // namespace fb

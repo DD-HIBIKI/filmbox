@@ -1,0 +1,1 @@
+{"version":1.0,"target":"bcm2835","pipeline_handler":{"min_unicam_buffers":2,"min_total_unicam_buffers":2,"raw_mandatory_stream":true,"output0_mandatory_stream":true}}

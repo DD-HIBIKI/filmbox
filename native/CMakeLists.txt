@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.16)
+project(FilmBoxNative VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(FB_HOST_TESTS_ONLY "Build portable unit tests without libcamera/turbojpeg/EGL" OFF)
+
+find_package(Threads REQUIRED)
+
+add_library(fb_core INTERFACE)
+target_include_directories(fb_core INTERFACE src)
+
+add_library(fb_lut STATIC src/fb_lut.cpp src/fb_film_cpu.cpp)
+target_link_libraries(fb_lut PUBLIC fb_core Threads::Threads)
+target_compile_options(fb_lut PRIVATE -O3 -Wall -Wextra -Wpedantic)
+
+if(NOT FB_HOST_TESTS_ONLY)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(CAMERA REQUIRED IMPORTED_TARGET libcamera>=0.8)
+  pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
+  pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+  pkg_check_modules(GLESV2 REQUIRED IMPORTED_TARGET glesv2)
+
+  add_library(fb_jpeg STATIC src/fb_jpeg.cpp)
+  target_link_libraries(fb_jpeg PUBLIC fb_core PkgConfig::TURBOJPEG)
+  target_compile_options(fb_jpeg PRIVATE -O2 -Wall -Wextra -Wpedantic)
+
+  add_library(fb_gpu STATIC src/fb_film_gpu.cpp)
+  target_link_libraries(fb_gpu PUBLIC fb_core fb_lut PkgConfig::EGL PkgConfig::GLESV2 ${CMAKE_DL_LIBS})
+  target_compile_options(fb_gpu PRIVATE -O3 -Wall -Wextra -Wpedantic)
+
+  add_executable(filmbox-native
+    src/main.cpp
+    src/fb_camera.cpp
+    src/fb_gallery.cpp
+    src/fb_wifi_share.cpp
+    src/fb_video.cpp
+  )
+  target_link_libraries(filmbox-native PRIVATE
+    fb_core
+    fb_lut
+    fb_gpu
+    fb_jpeg
+    PkgConfig::CAMERA
+    PkgConfig::TURBOJPEG
+    Threads::Threads
+  )
+  target_compile_options(filmbox-native PRIVATE -O2 -Wall -Wextra -Wpedantic)
+endif()
+
+enable_testing()
+
+add_executable(settings_tests tests/settings_tests.cpp)
+target_link_libraries(settings_tests PRIVATE fb_core)
+target_compile_options(settings_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME settings_tests COMMAND settings_tests)
+
+add_executable(geometry_tests tests/geometry_tests.cpp)
+target_link_libraries(geometry_tests PRIVATE fb_core)
+target_compile_options(geometry_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME geometry_tests COMMAND geometry_tests)
+
+add_executable(canvas_tests tests/canvas_tests.cpp)
+target_link_libraries(canvas_tests PRIVATE fb_core)
+target_compile_options(canvas_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME canvas_tests COMMAND canvas_tests)
+
+add_executable(lut_tests tests/lut_tests.cpp)
+target_link_libraries(lut_tests PRIVATE fb_core fb_lut)
+target_compile_options(lut_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME lut_tests COMMAND lut_tests)
+
+add_executable(qr_tests tests/qr_tests.cpp)
+target_link_libraries(qr_tests PRIVATE fb_core)
+target_compile_options(qr_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME qr_tests COMMAND qr_tests)
+
+add_executable(hdr_tests tests/hdr_tests.cpp)
+target_link_libraries(hdr_tests PRIVATE fb_core Threads::Threads)
+target_compile_options(hdr_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME hdr_tests COMMAND hdr_tests)

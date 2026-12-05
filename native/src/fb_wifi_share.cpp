@@ -1,0 +1,1033 @@
+#include "fb_wifi_share.hpp"
+#include "fb_gallery.hpp"
+#include "fb_log.hpp"
+#include "fb_lut.hpp"
+#include "fb_settings.hpp"
+#include "fb_ui.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <vector>
+
+namespace fb {
+
+namespace {
+
+std::string generate_token(size_t len = 12) {
+    static constexpr char kAlpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out(len, 'A');
+    std::vector<uint8_t> raw(len);
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    bool got = false;
+    if (fd >= 0) {
+        got = (::read(fd, raw.data(), len) == static_cast<ssize_t>(len));
+        ::close(fd);
+    }
+    if (!got) {
+        std::random_device rd;
+        for (size_t i = 0; i < len; ++i) raw[i] = static_cast<uint8_t>(rd());
+    }
+    for (size_t i = 0; i < len; ++i) out[i] = kAlpha[raw[i] & 63u];
+    return out;
+}
+
+bool ct_equal(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+std::string url_decode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                return -1;
+            };
+            int hi = hex(s[i + 1]), lo = hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(s[i] == '+' ? ' ' : s[i]);
+    }
+    return out;
+}
+
+std::string html_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '<': out += "\\u003c"; break;
+            case '>': out += "\\u003e"; break;
+            case '/': out += "\\/"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+// Parse RFC 7233 single byte range ("bytes=start-end", "bytes=start-", "bytes=-suffix").
+// Returns: 0 = no Range / ignore multi-range (serve 200), 1 = valid single range (206), -1 = unsatisfiable (416).
+int parse_byte_range(std::string_view range_hdr, uint64_t file_size, uint64_t &start, uint64_t &end) noexcept {
+    if (range_hdr.empty()) return 0;
+    if (range_hdr.size() < 7) return 0;
+    // Case-insensitive "bytes=" prefix
+    static constexpr char kPfx[] = "bytes=";
+    for (size_t i = 0; i < 6; ++i) {
+        if (std::tolower(static_cast<unsigned char>(range_hdr[i])) != kPfx[i]) return 0;
+    }
+    std::string_view spec = range_hdr.substr(6);
+    if (spec.find(',') != std::string_view::npos) return 0;  // multi-range -> fall back to 200 OK
+    size_t dash = spec.find('-');
+    if (dash == std::string_view::npos) return 0;
+    if (file_size == 0) return -1;
+
+    std::string_view a = spec.substr(0, dash);
+    std::string_view b = spec.substr(dash + 1);
+    auto parse_u64 = [](std::string_view sv, uint64_t &out) noexcept -> bool {
+        if (sv.empty()) return false;
+        uint64_t v = 0;
+        for (char c : sv) {
+            if (c < '0' || c > '9') return false;
+            uint64_t d = static_cast<uint64_t>(c - '0');
+            if (v > (UINT64_MAX - d) / 10u) return false;
+            v = v * 10u + d;
+        }
+        out = v;
+        return true;
+    };
+
+    if (a.empty()) {
+        // Suffix range: bytes=-N
+        uint64_t suffix = 0;
+        if (!parse_u64(b, suffix) || suffix == 0) return -1;
+        start = (suffix >= file_size) ? 0u : (file_size - suffix);
+        end = file_size - 1u;
+        return 1;
+    }
+
+    uint64_t s = 0;
+    if (!parse_u64(a, s)) return 0;
+    if (s >= file_size) return -1;
+    if (b.empty()) {
+        start = s;
+        end = file_size - 1u;
+        return 1;
+    }
+    uint64_t e = 0;
+    if (!parse_u64(b, e)) return 0;
+    if (e < s) return -1;
+    start = s;
+    end = std::min(e, file_size - 1u);
+    return 1;
+}
+
+std::string content_type_for(const std::filesystem::path &p) {
+    std::string ext = p.extension().string();
+    for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".png") return "image/png";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".mp4") return "video/mp4";
+    return "application/octet-stream";
+}
+
+bool send_all(int fd, const void *data, size_t len) noexcept {
+    const auto *p = static_cast<const uint8_t *>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void send_simple_response(int fd, const char *status, const char *ctype,
+                          const std::string &body, const std::string &extra_headers = "") {
+    std::ostringstream hdr;
+    hdr << "HTTP/1.1 " << status << "\r\n"
+        << "Content-Type: " << ctype << "\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Cache-Control: no-store\r\n"
+        << "Connection: close\r\n"
+        << extra_headers
+        << "\r\n";
+    std::string hs = hdr.str();
+    if (send_all(fd, hs.data(), hs.size()) && !body.empty()) {
+        send_all(fd, body.data(), body.size());
+    }
+}
+
+std::string extract_query_param(std::string_view query, std::string_view name) {
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        if (amp == std::string_view::npos) amp = query.size();
+        std::string_view kv = query.substr(pos, amp - pos);
+        size_t eq = kv.find('=');
+        if (eq != std::string_view::npos && kv.substr(0, eq) == name) {
+            return url_decode(kv.substr(eq + 1));
+        }
+        pos = amp + 1;
+    }
+    return {};
+}
+
+std::string extract_cookie(std::string_view headers, std::string_view name) {
+    size_t pos = 0;
+    while (pos < headers.size()) {
+        size_t eol = headers.find("\r\n", pos);
+        if (eol == std::string_view::npos) eol = headers.size();
+        std::string_view line = headers.substr(pos, eol - pos);
+        if (line.size() > 7) {
+            std::string pfx(line.substr(0, 7));
+            for (char &c : pfx) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (pfx == "cookie:") {
+                std::string_view val = line.substr(7);
+                size_t cur = 0;
+                while (cur < val.size()) {
+                    while (cur < val.size() && (val[cur] == ' ' || val[cur] == ';')) ++cur;
+                    size_t semi = val.find(';', cur);
+                    if (semi == std::string_view::npos) semi = val.size();
+                    std::string_view pair = val.substr(cur, semi - cur);
+                    size_t eq = pair.find('=');
+                    if (eq != std::string_view::npos && pair.substr(0, eq) == name) {
+                        return std::string(pair.substr(eq + 1));
+                    }
+                    cur = semi + 1;
+                }
+            }
+        }
+        pos = eol + 2;
+    }
+    return {};
+}
+
+std::string extract_header(std::string_view headers, std::string_view lower_name) {
+    size_t pos = 0;
+    while (pos < headers.size()) {
+        size_t eol = headers.find("\r\n", pos);
+        if (eol == std::string_view::npos) eol = headers.size();
+        std::string_view line = headers.substr(pos, eol - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos && colon == lower_name.size()) {
+            bool match = true;
+            for (size_t i = 0; i < colon; ++i) {
+                if (std::tolower(static_cast<unsigned char>(line[i])) != lower_name[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                std::string_view val = line.substr(colon + 1);
+                while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+                while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+                return std::string(val);
+            }
+        }
+        pos = eol + 2;
+    }
+    return {};
+}
+
+// Sanitize uploaded .cube filename -> lowercase "<safe_stem>.cube" or "" if invalid.
+std::string sanitize_cube_filename(std::string_view raw) {
+    // Strip any path prefix (both '/' and '\')
+    size_t slash = raw.find_last_of("/\\");
+    if (slash != std::string_view::npos) raw = raw.substr(slash + 1);
+    if (raw.size() < 6 || raw.size() > 96) return {};
+    std::string ext(raw.substr(raw.size() - 5));
+    for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != ".cube") return {};
+
+    std::string_view stem_in = raw.substr(0, raw.size() - 5);
+    std::string stem;
+    stem.reserve(stem_in.size());
+    for (unsigned char ch : stem_in) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            stem.push_back(static_cast<char>(ch));
+        } else if (ch >= 'A' && ch <= 'Z') {
+            stem.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if (ch == ' ' || ch == '.') {
+            if (!stem.empty() && stem.back() != '_') stem.push_back('_');
+        }
+    }
+    while (!stem.empty() && (stem.front() == '_' || stem.front() == '-')) stem.erase(stem.begin());
+    while (!stem.empty() && (stem.back() == '_' || stem.back() == '-')) stem.pop_back();
+    if (stem.empty() || stem.size() > 48) return {};
+    return stem + ".cube";
+}
+
+bool save_bytes_atomic_0644(const std::filesystem::path &dst, const std::string &data, std::string &err) {
+    std::error_code ec;
+    std::filesystem::create_directories(dst.parent_path(), ec);
+    if (ec) {
+        err = "mkdir failed: " + ec.message();
+        return false;
+    }
+    std::string tmpl = (dst.parent_path() / (".lut_tmp_XXXXXX")).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = ::mkstemp(buf.data());
+    if (fd < 0) {
+        err = std::string("mkstemp failed: ") + std::strerror(errno);
+        return false;
+    }
+    std::filesystem::path tmp_path(buf.data());
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            err = std::string("write failed: ") + std::strerror(errno);
+            ::close(fd);
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    (void)::fchmod(fd, 0644);
+    (void)::fsync(fd);
+    ::close(fd);
+    std::filesystem::rename(tmp_path, dst, ec);
+    if (ec) {
+        err = "rename failed: " + ec.message();
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::string detect_lan_ip() {
+    int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return "127.0.0.1";
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(1);
+    ::inet_pton(AF_INET, "10.255.255.255", &dst.sin_addr);
+    std::string ip = "127.0.0.1";
+    if (::connect(s, reinterpret_cast<sockaddr *>(&dst), sizeof(dst)) == 0) {
+        sockaddr_in local{};
+        socklen_t len = sizeof(local);
+        if (::getsockname(s, reinterpret_cast<sockaddr *>(&local), &len) == 0) {
+            char buf[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf))) {
+                ip = buf;
+            }
+        }
+    }
+    ::close(s);
+    return ip;
+}
+
+WifiShareServer::WifiShareServer(const std::filesystem::path &media_root,
+                                 uint16_t port,
+                                 std::filesystem::path user_luts_dir)
+    : root_(media_root),
+      user_luts_dir_(user_luts_dir.empty() ? (default_config_path().parent_path() / "luts")
+                                           : std::move(user_luts_dir)),
+      requested_port_(port) {}
+
+WifiShareServer::~WifiShareServer() {
+    stop();
+}
+
+bool WifiShareServer::token_valid(const std::string &candidate) const noexcept {
+    return !token_.empty() && ct_equal(candidate, token_);
+}
+
+bool WifiShareServer::start(std::string *err_out) {
+    if (running_.load()) return true;
+    error_.clear();
+
+    std::error_code ec;
+    std::filesystem::create_directories(root_, ec);
+    canonical_root_ = std::filesystem::weakly_canonical(root_, ec);
+    if (ec || canonical_root_.empty()) {
+        canonical_root_ = std::filesystem::absolute(root_);
+    }
+
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        error_ = "socket failed";
+        if (err_out) *err_out = error_;
+        return false;
+    }
+    int opt = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(requested_port_);
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+        error_ = std::string("bind port ") + std::to_string(requested_port_) + " failed: " + std::strerror(errno);
+        ::close(fd);
+        if (err_out) *err_out = error_;
+        return false;
+    }
+    if (::listen(fd, 16) < 0) {
+        error_ = std::string("listen failed: ") + std::strerror(errno);
+        ::close(fd);
+        if (err_out) *err_out = error_;
+        return false;
+    }
+
+    sockaddr_in actual{};
+    socklen_t alen = sizeof(actual);
+    bound_port_ = requested_port_;
+    if (::getsockname(fd, reinterpret_cast<sockaddr *>(&actual), &alen) == 0) {
+        bound_port_ = ntohs(actual.sin_port);
+    }
+
+    if (token_.empty()) token_ = generate_token(12);
+    std::string ip = detect_lan_ip();
+    host_port_ = ip + ":" + std::to_string(bound_port_);
+    url_ = "http://" + host_port_ + "/?key=" + token_;
+    qr_ = encode_qr_text(url_);
+
+    listen_fd_ = fd;
+    running_.store(true);
+    thread_ = std::thread(&WifiShareServer::serve_loop, this);
+    log_event("WIFI", "started " + host_port_ + " root=" + canonical_root_.string());
+    return true;
+}
+
+void WifiShareServer::stop() noexcept {
+    if (!running_.exchange(false)) return;
+    if (thread_.joinable()) thread_.join();
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    log_event("WIFI", "stopped");
+}
+
+void WifiShareServer::serve_loop() {
+    while (running_.load()) {
+        pollfd pfd{listen_fd_, POLLIN, 0};
+        int rc = ::poll(&pfd, 1, 100);
+        if (rc <= 0) continue;
+        if (!(pfd.revents & POLLIN)) continue;
+
+        sockaddr_in peer{};
+        socklen_t plen = sizeof(peer);
+        int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr *>(&peer), &plen, SOCK_CLOEXEC);
+        if (cfd < 0) continue;
+
+        timeval tv{5, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        handle_client(cfd);
+        ::close(cfd);
+    }
+}
+
+void WifiShareServer::handle_client(int client_fd) {
+    // Read HTTP headers completely (up to 16 KB) so POST bodies arriving in subsequent TCP segments work cleanly.
+    std::string raw_req;
+    raw_req.reserve(4096);
+    size_t hdr_end = std::string::npos;
+    char tmp[4096];
+    while (hdr_end == std::string::npos && raw_req.size() < 16384) {
+        ssize_t n = ::recv(client_fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        raw_req.append(tmp, static_cast<size_t>(n));
+        hdr_end = raw_req.find("\r\n\r\n");
+    }
+    if (hdr_end == std::string::npos) return;
+
+    std::string_view hdr_block(raw_req.data(), hdr_end);
+    size_t line_end = hdr_block.find("\r\n");
+    if (line_end == std::string_view::npos) return;
+    std::string_view req_line = hdr_block.substr(0, line_end);
+    std::string_view headers = hdr_block.substr(line_end + 2);
+
+    size_t sp1 = req_line.find(' ');
+    if (sp1 == std::string_view::npos) return;
+    size_t sp2 = req_line.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos) return;
+
+    std::string_view method = req_line.substr(0, sp1);
+    if (method != "GET" && method != "HEAD" && method != "POST") {
+        send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed\n");
+        return;
+    }
+
+    std::string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    std::string_view path_part = target;
+    std::string_view query_part;
+    size_t qm = target.find('?');
+    if (qm != std::string_view::npos) {
+        path_part = target.substr(0, qm);
+        query_part = target.substr(qm + 1);
+    }
+
+    const std::string q_key = extract_query_param(query_part, "key");
+    const std::string c_key = extract_cookie(headers, "fb_key");
+    if (!token_valid(q_key) && !token_valid(c_key)) {
+        send_simple_response(client_fd, "403 Forbidden", "text/plain; charset=utf-8",
+                             "403 Forbidden — scan the QR code on Cardputer Zero to access FilmBox Gallery.\n");
+        return;
+    }
+
+    std::string set_cookie;
+    if (token_valid(q_key)) {
+        set_cookie = "Set-Cookie: fb_key=" + token_ + "; Path=/; HttpOnly; SameSite=Strict\r\n";
+    }
+
+    // POST /upload-lut?name=xxx.cube — validate & atomically save custom 3D LUT to ~/.config/filmbox/luts/
+    if (method == "POST" && path_part == "/upload-lut") {
+        std::string safe_name = sanitize_cube_filename(extract_query_param(query_part, "name"));
+        if (safe_name.empty()) {
+            send_simple_response(client_fd, "400 Bad Request", "application/json",
+                                 R"json({"ok":false,"error":"Invalid filename (must end with .cube)"})json");
+            return;
+        }
+        std::string cl_str = extract_header(headers, "content-length");
+        size_t content_len = 0;
+        try {
+            content_len = std::stoull(cl_str);
+        } catch (...) {
+            content_len = 0;
+        }
+        constexpr size_t kMaxLutBytes = 4u * 1024u * 1024u;
+        if (content_len == 0 || content_len > kMaxLutBytes) {
+            send_simple_response(client_fd, "413 Payload Too Large", "application/json",
+                                 R"({"ok":false,"error":"LUT file must be 1 byte to 4 MB"})");
+            return;
+        }
+
+        std::string body = raw_req.substr(hdr_end + 4);
+        body.reserve(content_len);
+        while (body.size() < content_len && running_.load()) {
+            size_t want = std::min(sizeof(tmp), content_len - body.size());
+            ssize_t n = ::recv(client_fd, tmp, want, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            body.append(tmp, static_cast<size_t>(n));
+        }
+        if (body.size() != content_len) {
+            send_simple_response(client_fd, "400 Bad Request", "application/json",
+                                 R"({"ok":false,"error":"Incomplete upload"})");
+            return;
+        }
+
+        // Write to temp file first & validate with real FilmBox .cube parser before publishing!
+        std::error_code ec;
+        std::filesystem::create_directories(user_luts_dir_, ec);
+        std::filesystem::path check_tmp = user_luts_dir_ / (".validate_" + std::to_string(::getpid()) + ".cube");
+        std::string save_err;
+        if (!save_bytes_atomic_0644(check_tmp, body, save_err)) {
+            send_simple_response(client_fd, "500 Internal Server Error", "application/json",
+                                 std::string(R"({"ok":false,"error":")") + html_escape(save_err) + "\"}");
+            return;
+        }
+        int lut_dim = 0;
+        try {
+            CubeLut parsed = load_cube_lut(check_tmp);
+            lut_dim = parsed.size;
+        } catch (const std::exception &e) {
+            std::filesystem::remove(check_tmp, ec);
+            send_simple_response(client_fd, "400 Bad Request", "application/json",
+                                 std::string(R"({"ok":false,"error":"Invalid .cube LUT: )") +
+                                     html_escape(e.what()) + "\"}");
+            return;
+        }
+
+        std::filesystem::path final_lut = user_luts_dir_ / safe_name;
+        std::filesystem::rename(check_tmp, final_lut, ec);
+        if (ec) {
+            std::filesystem::remove(check_tmp, ec);
+            send_simple_response(client_fd, "500 Internal Server Error", "application/json",
+                                 R"({"ok":false,"error":"Failed to save LUT"})");
+            return;
+        }
+        luts_changed_.store(true);
+        log_event("WIFI", "uploaded LUT " + final_lut.string() + " dim=" + std::to_string(lut_dim) +
+                              " bytes=" + std::to_string(body.size()));
+        std::ostringstream resp;
+        resp << R"({"ok":true,"name":")" << safe_name << R"(","dim":)" << lut_dim
+             << R"(,"bytes":)" << body.size() << "}";
+        send_simple_response(client_fd, "200 OK", "application/json", resp.str());
+        return;
+    }
+
+    // POST /delete-lut?name=xxx.cube — remove a user-installed .cube file inside user_luts_dir_
+    if (method == "POST" && path_part == "/delete-lut") {
+        std::string safe_name = sanitize_cube_filename(extract_query_param(query_part, "name"));
+        if (safe_name.empty()) {
+            send_simple_response(client_fd, "400 Bad Request", "application/json",
+                                 R"({"ok":false,"error":"Invalid LUT name"})");
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::path target_lut = user_luts_dir_ / safe_name;
+        if (!std::filesystem::is_regular_file(target_lut, ec) || !std::filesystem::remove(target_lut, ec)) {
+            send_simple_response(client_fd, "404 Not Found", "application/json",
+                                 R"({"ok":false,"error":"LUT not found in user folder"})");
+            return;
+        }
+        luts_changed_.store(true);
+        log_event("WIFI", "deleted user LUT " + target_lut.string());
+        send_simple_response(client_fd, "200 OK", "application/json", R"({"ok":true})");
+        return;
+    }
+
+    if (method == "POST") {
+        send_simple_response(client_fd, "404 Not Found", "text/plain", "Not Found\n");
+        return;
+    }
+
+    // 0. JSON media manifest (/api/files) — enables iOS Shortcuts / batch sync into Photos
+    if (path_part == "/api/files") {
+        auto items = scan_media_library(canonical_root_);
+        std::ostringstream js;
+        js << "{\"count\":" << items.size() << ",\"files\":[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto &it = items[i];
+            const char *kind = (it.kind == MediaKind::Photo) ? "photo" :
+                               (it.kind == MediaKind::Timelapse) ? "timelapse" :
+                               (it.kind == MediaKind::Gif) ? "gif" : "video";
+            if (i > 0) js << ',';
+            js << "{\"name\":\"" << json_escape(it.path.filename().string())
+               << "\",\"rel\":\"" << json_escape(it.rel_path)
+               << "\",\"kind\":\"" << kind
+               << "\",\"bytes\":" << it.size_bytes
+               << ",\"url\":\"/file/" << json_escape(it.rel_path) << "?key=" << json_escape(token_)
+               << "\",\"dl\":\"/file/" << json_escape(it.rel_path) << "?dl=1&key=" << json_escape(token_)
+               << "\"}";
+        }
+        js << "]}";
+        send_simple_response(client_fd, "200 OK", "application/json; charset=utf-8",
+                             (method == "HEAD") ? "" : js.str(), set_cookie);
+        return;
+    }
+
+    // 1. Index page: mobile-first iPhone/Android Photos-friendly gallery + full-res lightbox + .cube LUT uploader
+    if (path_part == "/" || path_part == "/index.html") {
+        auto items = scan_media_library(canonical_root_);
+        std::vector<std::string> user_luts;
+        {
+            std::error_code ec;
+            if (std::filesystem::is_directory(user_luts_dir_, ec)) {
+                for (std::filesystem::directory_iterator it(user_luts_dir_, ec), end; it != end && !ec; it.increment(ec)) {
+                    if (!it->is_regular_file(ec)) continue;
+                    std::string fn = it->path().filename().string();
+                    if (fn.empty() || fn[0] == '.') continue;
+                    std::string low = fn;
+                    for (char &c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (low.ends_with(".cube")) user_luts.push_back(fn);
+                }
+            }
+            std::sort(user_luts.begin(), user_luts.end());
+        }
+
+        std::ostringstream items_js;
+        items_js << "[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto &it = items[i];
+            const char *kind = (it.kind == MediaKind::Photo) ? "photo" :
+                               (it.kind == MediaKind::Timelapse) ? "timelapse" :
+                               (it.kind == MediaKind::Gif) ? "gif" : "video";
+            if (i > 0) items_js << ',';
+            items_js << "{\"name\":\"" << json_escape(it.path.filename().string())
+                     << "\",\"kind\":\"" << kind
+                     << "\",\"kb\":" << (it.size_bytes / 1024u)
+                     << ",\"url\":\"/file/" << json_escape(it.rel_path) << "?key=" << json_escape(token_)
+                     << "\",\"dl\":\"/file/" << json_escape(it.rel_path) << "?dl=1&key=" << json_escape(token_)
+                     << "\"}";
+        }
+        items_js << "]";
+
+        std::ostringstream html;
+        html << "<!doctype html><html><head><meta charset=utf-8>"
+             << "<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+             << "<title>FilmBox Gallery & LUTs</title>"
+             << "<style>"
+             << "*{box-sizing:border-box}"
+             << "body{margin:0;background:#0d1117;color:#e6eef2;font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;padding:12px 12px 28px}"
+             << "h1{font-size:18px;margin:0 0 8px;color:#5ceec9;display:flex;align-items:baseline;justify-content:space-between}"
+             << "h1 small{color:#8fa6b2;font-weight:400;font-size:13px}"
+             << ".tip{background:#12202b;border:1px solid #264659;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:12px;line-height:1.45;color:#bce6f2}"
+             << ".tip b{color:#5ceec9}"
+             << "details.box{background:#151d26;border:1px solid #2b3a4a;border-radius:8px;padding:8px 10px;margin-bottom:12px}"
+             << "details.box summary{font-size:13px;font-weight:700;color:#fac35f;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center}"
+             << "details.box summary::-webkit-details-marker{display:none}"
+             << ".row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}"
+             << ".msg{margin-top:6px;font-size:12px;color:#5ceec9}"
+             << ".luts{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}"
+             << ".chip{background:#1f2c3a;border:1px solid #35495e;border-radius:14px;padding:3px 9px;font-size:11px;display:inline-flex;align-items:center;gap:6px}"
+             << ".chip button{background:none;border:none;color:#ff5e84;cursor:pointer;font-weight:700;padding:0}"
+             << ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(156px,1fr));gap:10px}"
+             << ".card{background:#161e28;border:1px solid #293848;border-radius:10px;overflow:hidden}"
+             << ".thumb{position:relative;cursor:pointer;background:#0a0f14}"
+             << ".thumb img{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;-webkit-touch-callout:none;user-select:none;-webkit-user-drag:none}"
+             << ".vid{width:100%;aspect-ratio:4/3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:#13212f;color:#5ceec9;font-weight:700;font-size:13px;cursor:pointer}"
+             << ".meta{padding:8px;font-size:12px}"
+             << ".name{word-break:break-all;color:#d6e4ea;font-size:11px;line-height:1.3}"
+             << ".sz{color:#7f96a3;font-size:11px;margin-top:2px}"
+             << ".acts{display:flex;gap:6px;margin-top:7px}"
+             << ".btn{display:inline-flex;align-items:center;justify-content:center;padding:6px 10px;background:#5ceec9;color:#08161a;text-decoration:none;border:none;border-radius:6px;font-weight:700;font-size:12px;cursor:pointer;flex:1}"
+             << ".btn.ghost{background:#22303e;color:#d6e4ea;flex:0 0 auto;padding:6px 9px;font-weight:600}"
+             << ".toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:rgba(16,26,36,.96);border:1px solid #5ceec9;color:#e6eef2;padding:9px 14px;border-radius:20px;font-size:12px;z-index:200;max-width:90vw;text-align:center;display:none}"
+             << ".lb{position:fixed;inset:0;background:rgba(7,10,14,.97);z-index:100;display:none;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}"
+             << ".lb.open{display:flex}"
+             << ".lb-top{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid #22303e;gap:8px}"
+             << ".lb-title{font-size:12px;color:#d6e4ea;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+             << ".lb-close{background:#243240;color:#fff;border:none;border-radius:16px;padding:6px 12px;font-size:13px;font-weight:700;cursor:pointer;flex:0 0 auto}"
+             << ".lb-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative;padding:8px;overflow:hidden}"
+             << ".lb-stage img{max-width:100%;max-height:100%;object-fit:contain;border-radius:4px;-webkit-touch-callout:default!important;-webkit-user-select:auto!important;user-select:auto!important}"
+             << ".lb-stage video{max-width:100%;max-height:100%;border-radius:4px;background:#000}"
+             << ".lb-hint{text-align:center;padding:7px 12px;font-size:13px;font-weight:700;color:#5ceec9;background:#11222c;border-top:1px solid #213847}"
+             << ".lb-hint small{display:block;font-weight:400;font-size:11px;color:#9ab2bf;margin-top:2px}"
+             << ".lb-bar{display:flex;gap:6px;padding:10px;background:#101720;border-top:1px solid #22303e}"
+             << ".lb-bar .btn{padding:9px 8px;font-size:12px;white-space:nowrap}"
+             << "</style></head><body>"
+             << "<h1>FilmBox Gallery <small>" << items.size() << " items</small></h1>"
+             << "<div id=topTip class=tip>点击照片查看 <b>8MP 高清原图</b>，长按原图可直接「存储到“照片”」（完整保留 Ultra HDR）。</div>"
+             << "<details class=box><summary><span>+ Upload 3D Film LUT (.cube)</span>"
+             << "<small style='color:#8fa6b2;font-weight:400'>" << user_luts.size() << " custom</small></summary>"
+             << "<div class=row><input id=lutFile type=file accept='.cube,.CUBE'>"
+             << "<button class=btn style='flex:0 0 auto' onclick='uploadLut()'>Upload LUT</button></div>"
+             << "<div id=lutMsg class=msg></div>";
+        if (!user_luts.empty()) {
+            html << "<div class=luts>";
+            for (const auto &fn : user_luts) {
+                std::string esc = html_escape(fn);
+                html << "<span class=chip>" << esc
+                     << "<button title='Delete' onclick=\"delLut('" << esc << "')\">&times;</button></span>";
+            }
+            html << "</div>";
+        }
+        html << "</details><div class=grid>";
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+            const auto &it = items[idx];
+            std::string rel = html_escape(it.rel_path);
+            std::string fname = html_escape(it.path.filename().string());
+            html << "<div class=card>";
+            if (it.kind == MediaKind::Photo) {
+                html << "<div class=thumb onclick='openLb(" << idx << ")'>"
+                     << "<img loading=lazy src='/thumb/" << rel << "?key=" << token_ << "' alt='" << fname << "'></div>";
+            } else {
+                const char *badge = (it.kind == MediaKind::Timelapse) ? "TIMELAPSE MP4" :
+                                    (it.kind == MediaKind::Gif) ? "GIF" : "VIDEO MP4";
+                html << "<div class=vid onclick='openLb(" << idx << ")'><span>&#9654;</span><span>" << badge << "</span></div>";
+            }
+            html << "<div class=meta><div class=name>" << fname << "</div>"
+                 << "<div class=sz>" << (it.size_bytes / 1024u) << " KB</div><div class=acts>";
+            if (it.kind == MediaKind::Photo || it.kind == MediaKind::Gif) {
+                html << "<button class=btn onclick='saveItem(" << idx << ",this)'>存相册</button>"
+                     << "<a class='btn ghost' download href='/file/" << rel << "?dl=1&key=" << token_ << "'>文件</a>";
+            } else {
+                html << "<button class=btn onclick='openLb(" << idx << ")'>播放</button>"
+                     << "<button class='btn ghost' onclick='saveItem(" << idx << ",this)'>保存</button>";
+            }
+            html << "</div></div></div>";
+        }
+        html << "</div>"
+             << "<div id=lb class=lb>"
+             << "<div class=lb-top><div id=lbTitle class=lb-title></div>"
+             << "<button class=lb-close onclick='closeLb()'>&#10005; 关闭</button></div>"
+             << "<div id=lbStage class=lb-stage>"
+             << "<img id=lbImg style='display:none' alt=''>"
+             << "<video id=lbVid style='display:none' controls playsinline preload=metadata></video>"
+             << "</div>"
+             << "<div id=lbHint class=lb-hint></div>"
+             << "<div class=lb-bar>"
+             << "<button class='btn ghost' onclick='stepLb(-1)'>&#8249; 上一张</button>"
+             << "<button id=lbShare class=btn style='display:none' onclick='shareCur(this)'>一键存相册</button>"
+             << "<a id=lbRaw class=btn target=_blank rel=noopener>打开原图</a>"
+             << "<a id=lbDl class='btn ghost' download>下载文件</a>"
+             << "<button class='btn ghost' onclick='stepLb(1)'>下一张 &#8250;</button>"
+             << "</div></div>"
+             << "<div id=toast class=toast></div>"
+             << "<script>"
+             << "const TOK='" << token_ << "';"
+             << "const ITEMS=" << items_js.str() << ";"
+             << "const IS_IOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);"
+             << "let CAN_SHARE=false;try{CAN_SHARE=!!(navigator.share&&navigator.canShare&&navigator.canShare({files:[new File(['x'],'a.jpg',{type:'image/jpeg'})]}));}catch(_){}"
+             << "let curIdx=-1,tx0=0,ty0=0,toastT=0;"
+             << "function showToast(s,ms=3200){const t=document.getElementById('toast');t.textContent=s;t.style.display='block';clearTimeout(toastT);toastT=setTimeout(()=>t.style.display='none',ms);}"
+             << "(function(){const tp=document.getElementById('topTip');"
+             << "if(CAN_SHARE){tp.innerHTML='点 <b>「存相册」</b> 可直接呼出系统分享菜单 → 选择 <b>「存储图像 / 存储视频」</b>（支持 8MP 与 Ultra HDR）。';}"
+             << "else if(IS_IOS){tp.innerHTML='iPhone 存相册：点照片或 <b>「存相册」</b> → <b>长按高清原图</b> → 点 <b>「存储到“照片”」</b>（直存相册且保留 Ultra HDR）。';}"
+             << "else{tp.innerHTML='点 <b>「存相册」</b> 直接保存原图到相册/下载目录；点击缩略图可左右滑动预览 8MP 原图。';}})();"
+             << "async function shareFile(it,btn){const old=btn?btn.textContent:'';"
+             << "if(btn){btn.disabled=true;btn.textContent='加载中...';}"
+             << "try{const r=await fetch(it.url);if(!r.ok)throw new Error('HTTP '+r.status);"
+             << "const b=await r.blob();const mime=b.type||(it.kind==='photo'?'image/jpeg':'video/mp4');"
+             << "const f=new File([b],it.name,{type:mime});"
+             << "await navigator.share({files:[f],title:it.name});"
+             << "}catch(e){if(e&&e.name!=='AbortError'){showToast('系统分享不可用，已切换原图预览');openLb(ITEMS.indexOf(it));}}"
+             << "finally{if(btn){btn.disabled=false;btn.textContent=old;}}}"
+             << "function triggerDl(it){const a=document.createElement('a');a.href=it.dl;a.download=it.name;document.body.appendChild(a);a.click();a.remove();}"
+             << "function saveItem(i,btn){const it=ITEMS[i];if(!it)return;"
+             << "if(CAN_SHARE){shareFile(it,btn);return;}"
+             << "if(it.kind==='photo'||it.kind==='gif'){"
+             << "if(IS_IOS){openLb(i);return;}"
+             << "triggerDl(it);showToast('已保存 '+it.name+'（可在手机相册查看）');return;}"
+             << "triggerDl(it);"
+             << "if(IS_IOS){showToast('已开始下载视频：在 Safari 左下角下载列表打开 → 点分享 →「存储视频」即可进相册',5000);}"
+             << "else{showToast('已开始下载 '+it.name);}}"
+             << "function openLb(i){if(i<0||i>=ITEMS.length)return;curIdx=i;const it=ITEMS[i];"
+             << "const lb=document.getElementById('lb'),img=document.getElementById('lbImg'),vid=document.getElementById('lbVid');"
+             << "const hint=document.getElementById('lbHint'),sh=document.getElementById('lbShare'),raw=document.getElementById('lbRaw'),dl=document.getElementById('lbDl');"
+             << "document.getElementById('lbTitle').textContent=(i+1)+'/'+ITEMS.length+' · '+it.name+' ('+it.kb+' KB)';"
+             << "raw.href=it.url;dl.href=it.dl;dl.download=it.name;"
+             << "sh.style.display=CAN_SHARE?'inline-flex':'none';"
+             << "raw.style.display=(!CAN_SHARE&&(it.kind==='photo'||it.kind==='gif'))?'inline-flex':'none';"
+             << "vid.pause();vid.removeAttribute('src');vid.load();vid.style.display='none';"
+             << "img.style.display='none';img.onload=null;img.onerror=null;"
+             << "if(it.kind==='photo'||it.kind==='gif'){"
+             << "hint.innerHTML='正在加载高清原图 ('+it.kb+' KB)...<small>加载完成后长按图片即可存进相册</small>';"
+             << "img.onload=()=>{if(CAN_SHARE){hint.innerHTML='高清原图已就绪 · 点下方「一键存相册」或长按图片保存<small>100% 原始 8MP / Ultra HDR 字节</small>';}"
+             << "else if(IS_IOS){hint.innerHTML='&#128070; 长按上方照片 → 点「存储到“照片”」<small>完整保留 8MP 分辨率、EXIF 与 iPhone Ultra HDR（左右滑可切换）</small>';}"
+             << "else{hint.innerHTML='高清原图已就绪 · 长按图片或点「下载文件」保存<small>左右滑动切换上一张 / 下一张</small>';}};"
+             << "img.onerror=()=>{hint.innerHTML='原图加载失败，请点下方「下载文件」重试';};"
+             << "img.src=it.url;img.style.display='block';"
+             << "}else{"
+             << "vid.src=it.url;vid.style.display='block';"
+             << "hint.innerHTML=IS_IOS?'视频预览 · 点下方「下载文件」后在 Safari 下载列表 → 分享 →「存储视频」进相册':'视频预览 · 点下方「下载文件」保存 MP4';}"
+             << "lb.classList.add('open');}"
+             << "function closeLb(){const vid=document.getElementById('lbVid');vid.pause();vid.removeAttribute('src');vid.load();"
+             << "document.getElementById('lb').classList.remove('open');curIdx=-1;}"
+             << "function stepLb(d){if(curIdx<0||!ITEMS.length)return;openLb((curIdx+d+ITEMS.length)%ITEMS.length);}"
+             << "function shareCur(btn){if(curIdx>=0&&ITEMS[curIdx])shareFile(ITEMS[curIdx],btn);}"
+             << "const stg=document.getElementById('lbStage');"
+             << "stg.addEventListener('touchstart',e=>{if(e.touches.length===1){tx0=e.touches[0].clientX;ty0=e.touches[0].clientY;}},{passive:true});"
+             << "stg.addEventListener('touchend',e=>{if(e.changedTouches.length!==1||!tx0)return;const dx=e.changedTouches[0].clientX-tx0,dy=e.changedTouches[0].clientY-ty0;tx0=0;if(Math.abs(dx)>55&&Math.abs(dx)>Math.abs(dy)*1.4){stepLb(dx<0?1:-1);}},{passive:true});"
+             << "document.addEventListener('keydown',e=>{if(curIdx<0)return;if(e.key==='Escape')closeLb();else if(e.key==='ArrowLeft')stepLb(-1);else if(e.key==='ArrowRight')stepLb(1);});"
+             << "async function uploadLut(){"
+             << "const f=document.getElementById('lutFile').files[0];"
+             << "const m=document.getElementById('lutMsg');"
+             << "if(!f){m.textContent='Please choose a .cube file first.';return;}"
+             << "m.textContent='Uploading '+f.name+'...';"
+             << "try{const r=await fetch('/upload-lut?name='+encodeURIComponent(f.name)+'&key='+TOK,{method:'POST',body:f});"
+             << "const j=await r.json();"
+             << "if(j.ok){m.textContent='Saved '+j.name+' ('+j.dim+'^3)! Close QR screen on camera to use.';setTimeout(()=>location.reload(),900);}"
+             << "else{m.style.color='#ff5e84';m.textContent='Error: '+(j.error||r.status);}}"
+             << "catch(e){m.style.color='#ff5e84';m.textContent='Upload failed: '+e;}}"
+             << "async function delLut(n){if(!confirm('Delete '+n+'?'))return;"
+             << "const r=await fetch('/delete-lut?name='+encodeURIComponent(n)+'&key='+TOK,{method:'POST'});"
+             << "const j=await r.json();if(j.ok)location.reload();else alert(j.error||'Failed');}"
+             << "</script></body></html>";
+        send_simple_response(client_fd, "200 OK", "text/html; charset=utf-8",
+                             (method == "HEAD") ? "" : html.str(), set_cookie);
+        return;
+    }
+
+    // 2. Helper to strictly resolve /file/<rel> or /thumb/<rel> inside canonical_root_
+    auto resolve_safe = [&](std::string_view prefix) -> std::optional<std::filesystem::path> {
+        if (!path_part.starts_with(prefix)) return std::nullopt;
+        std::string rel = url_decode(path_part.substr(prefix.size()));
+        if (rel.empty() || rel.find("..") != std::string::npos || rel[0] == '/') return std::nullopt;
+        std::error_code ec;
+        std::filesystem::path cand = std::filesystem::weakly_canonical(canonical_root_ / rel, ec);
+        if (ec || !std::filesystem::is_regular_file(cand, ec)) return std::nullopt;
+        std::string cand_s = cand.string();
+        std::string root_s = canonical_root_.string();
+        if (!root_s.empty() && root_s.back() != '/') root_s.push_back('/');
+        if (!cand_s.starts_with(root_s)) return std::nullopt;
+        if (cand.filename().string().starts_with(".")) return std::nullopt;
+        return cand;
+    };
+
+    // 3. Thumbnail endpoint (/thumb/<rel>)
+    if (auto p = resolve_safe("/thumb/")) {
+        std::vector<uint8_t> jpg;
+        if (make_jpeg_thumbnail_bytes(*p, 360, 270, jpg, 78)) {
+            std::ostringstream hdr;
+            hdr << "HTTP/1.1 200 OK\r\n"
+                << "Content-Type: image/jpeg\r\n"
+                << "Content-Length: " << jpg.size() << "\r\n"
+                << "Cache-Control: private, max-age=300\r\n"
+                << "Connection: close\r\n\r\n";
+            std::string hs = hdr.str();
+            if (send_all(client_fd, hs.data(), hs.size()) && method != "HEAD") {
+                send_all(client_fd, jpg.data(), jpg.size());
+            }
+            return;
+        }
+        send_simple_response(client_fd, "404 Not Found", "text/plain", "Thumbnail unavailable\n");
+        return;
+    }
+
+    // 4. Full-res streaming file endpoint (/file/<rel>) — 64 KB chunks + RFC 7233 byte-Range (iOS Safari MP4!)
+    if (auto p = resolve_safe("/file/")) {
+        std::error_code ec;
+        uint64_t fsz = std::filesystem::file_size(*p, ec);
+        std::ifstream in(*p, std::ios::binary);
+        if (ec || !in) {
+            send_simple_response(client_fd, "404 Not Found", "text/plain", "File unreadable\n");
+            return;
+        }
+        bool force_dl = (extract_query_param(query_part, "dl") == "1");
+        uint64_t r_start = 0, r_end = (fsz > 0) ? (fsz - 1u) : 0u;
+        int range_rc = 0;
+        if (!force_dl) {
+            std::string range_hdr = extract_header(headers, "range");
+            range_rc = parse_byte_range(range_hdr, fsz, r_start, r_end);
+            if (range_rc < 0) {
+                std::ostringstream err_hdr;
+                err_hdr << "Content-Range: bytes */" << fsz << "\r\n";
+                send_simple_response(client_fd, "416 Range Not Satisfiable", "text/plain",
+                                     "Range Not Satisfiable\n", err_hdr.str());
+                return;
+            }
+        }
+        uint64_t send_len = (fsz == 0) ? 0u : (r_end - r_start + 1u);
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 " << ((range_rc == 1) ? "206 Partial Content" : "200 OK") << "\r\n"
+            << "Content-Type: " << content_type_for(*p) << "\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "Content-Length: " << send_len << "\r\n"
+            << "Cache-Control: private, max-age=60\r\n"
+            << "Connection: close\r\n";
+        if (range_rc == 1) {
+            hdr << "Content-Range: bytes " << r_start << "-" << r_end << "/" << fsz << "\r\n";
+        }
+        if (force_dl) {
+            hdr << "Content-Disposition: attachment; filename=\"" << p->filename().string() << "\"\r\n";
+        } else {
+            hdr << "Content-Disposition: inline; filename=\"" << p->filename().string() << "\"\r\n";
+        }
+        hdr << "\r\n";
+        std::string hs = hdr.str();
+        if (!send_all(client_fd, hs.data(), hs.size()) || method == "HEAD" || send_len == 0) return;
+
+        if (r_start > 0) {
+            in.seekg(static_cast<std::streamoff>(r_start), std::ios::beg);
+            if (!in) return;
+        }
+        std::vector<char> chunk(65536);
+        uint64_t remaining = send_len;
+        while (remaining > 0 && in && running_.load()) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
+            in.read(chunk.data(), static_cast<std::streamsize>(want));
+            std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            if (!send_all(client_fd, chunk.data(), static_cast<size_t>(got))) break;
+            remaining -= static_cast<uint64_t>(got);
+        }
+        return;
+    }
+
+    send_simple_response(client_fd, "404 Not Found", "text/plain", "Not Found\n");
+}
+
+void WifiShareServer::draw_overlay(Canvas &c) const {
+    c.leatherette(0, 0, c.w, c.h);
+    c.brushed_silver(0, 0, c.w, 16);
+    c.rect(5, 5, 5, 5, palette::kFujiRed);
+    c.text(14, 4, "WI-FI QR SHARE", palette::kDarkText);
+    c.text3(c.w - 64u, 6, "W / ESC CLOSE", palette::kSilverEdge);
+
+    if (!error_.empty()) {
+        c.text(8, 38, "SHARE START FAILED", palette::kMagenta);
+        c.text(8, 56, error_.substr(0, 44), palette::kPaper);
+        return;
+    }
+
+    if (host_port_.starts_with("127.0.0.1:")) {
+        c.text(8, 36, "NO WI-FI CONNECTION", palette::kMagenta);
+        c.text(8, 56, "CONNECT TO WI-FI THEN PRESS W", palette::kPaper);
+        c.text(8, 76, url_.substr(0, 44), palette::kMuted);
+        return;
+    }
+
+    // Draw crisp integer-scaled QR code with white quiet zone on left side
+    const int avail = static_cast<int>(c.h) - 22;
+    const int quiet = 2;
+    const int total_mod = qr_.size + quiet * 2;
+    const int scale = std::max(1, avail / std::max(1, total_mod));
+    const int box = total_mod * scale;
+    const int qx = 6;
+    const int qy = 18 + std::max(0, (avail - box) / 2);
+
+    c.rect(static_cast<uint32_t>(qx), static_cast<uint32_t>(qy),
+           static_cast<uint32_t>(box), static_cast<uint32_t>(box), pack565(255, 255, 255));
+    for (int my = 0; my < qr_.size; ++my) {
+        for (int mx = 0; mx < qr_.size; ++mx) {
+            if (qr_.at(mx, my)) {
+                c.rect(static_cast<uint32_t>(qx + (mx + quiet) * scale),
+                       static_cast<uint32_t>(qy + (my + quiet) * scale),
+                       static_cast<uint32_t>(scale),
+                       static_cast<uint32_t>(scale), 0);
+            }
+        }
+    }
+
+    const uint32_t tx = static_cast<uint32_t>(qx + box + 10);
+    c.text(tx, 24, "SCAN ON PHONE", palette::kMint);
+    c.text(tx, 42, host_port_, palette::kPaper);
+    c.text(tx, 64, "SAME WI-FI LAN", palette::kMuted);
+    c.text(tx, 80, "DOWNLOAD MEDIA", palette::kMuted);
+    c.text(tx, 96, "UPLOAD .CUBE LUT", palette::kMint);
+    c.text(tx, 122, "TOKEN PROTECTED", palette::kAmber);
+    c.text(tx, 140, "QR V" + std::to_string(qr_.version) + " " + std::to_string(qr_.size) + "X" + std::to_string(qr_.size), palette::kMuted);
+}
+
+}  // namespace fb

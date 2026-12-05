@@ -1,0 +1,20 @@
+# NOTICE — FilmBox Native (C++20)
+
+FilmBox Native is derived from **CyberCam Native v0.8.1** by Cybern0mads
+(<https://github.com/cybern0mads/CyberCam>), licensed under the MIT License.
+
+Adopted from CyberCam v0.8.1:
+- RGB565 framebuffer mmap display, bitmap font (`src/font.inc`), and evdev
+  keyboard input chassis
+- `config/low-memory.yaml` (`min_unicam_buffers: 2`) libcamera VC4 profile
+- Debounced settings save pattern and CMake/CTest project layout
+
+Reworked by HIBIKI for FilmBox:
+- Dual-mode 25 fps full-FoV (`1640x1232` binned → `320x170`) viewfinder +
+  on-demand 8 MP (`3280x2464`) still capture with pause-without-teardown
+  lifecycle and zero silent 2 MP downgrade
+- `libturbojpeg` direct atomic JPEG encoding (replacing scalar row-by-row libjpeg)
+- Full compatibility with FilmBox `~/.config/filmbox/settings.json`,
+  `~/Pictures/FilmBox/Photos/`, `.cube` LUT discovery, and structured `camera.log`
+- Upcoming Phase 2/3: fixed VC4 EGL/GLES2 PBO GPU + 4-core CPU 3D LUT / halation /
+  grain / sky-only colour fix, gallery, Wi-Fi QR share, and H.264+AAC video.
