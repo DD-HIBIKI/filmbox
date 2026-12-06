@@ -14,3 +14,10 @@ docs/comparisons/
 *.obj
 cybercam-cybercam-base/
 native/build/
+
+# local credentials
+.device_pass
+
+# local credentials and build output
+.device_pass
+*.deb
