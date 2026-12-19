@@ -193,6 +193,16 @@ CubeLut load_cube_lut(const std::filesystem::path &path) {
         lut.table_rgbx[i * 4 + 3] = 0;
     }
 
+    // Record LUT white-point luminance from corner (N-1, N-1, N-1) so highlight glow threshold
+    // adapts cleanly across film stocks that roll off highlights (e.g. Ektar=233, Classic Chrome=250).
+    {
+        const size_t wi = (entries - 1u) * 4u;
+        const int wr = lut.table_rgbx[wi + 0];
+        const int wg = lut.table_rgbx[wi + 1];
+        const int wb = lut.table_rgbx[wi + 2];
+        lut.white_luma = static_cast<uint8_t>((77 * wr + 150 * wg + 29 * wb + 128) >> 8);
+    }
+
     // Build 2D GL atlas layout: width = N*N (x = b*N + r), height = N (y = g), RGB8.
     lut.atlas_rgb8.resize(entries * 3u);
     for (int g = 0; g < size; ++g) {
@@ -374,10 +384,15 @@ RgbImage build_glow_single_pass(const RgbImage &src,
     const bool use_wb = (wb_shift_r != 0 || wb_shift_b != 0);
     const auto r_lut = make_wb_shift_lut(wb_shift_r);
     const auto b_lut = make_wb_shift_lut(wb_shift_b);
-    const int thresh = std::clamp(threshold, 0, 254);
-    const int span = 255 - thresh;
+    const int white_l = std::clamp(static_cast<int>(lut.white_luma), 180, 255);
+    const int auto_thresh = std::clamp(white_l - 26, 170, 232);
+    const int eff_req = (threshold < 0) ? auto_thresh : std::min(threshold, auto_thresh);
+    const int thresh = std::clamp(eff_req, 0, white_l - 1);
+    const int span = std::max(1, white_l - thresh);
 
-    // 1. Single-pass 4x4 box downsample + WB shift + sky fix + 3D LUT + highlight mask (1 channel, ~505 KB at 8MP).
+    // 1. Single-pass 4x4 box downsample + WB shift + sky fix + 3D LUT + smooth quadratic highlight mask.
+    //    Quadratic ramp (t^2) keeps bright skin, white rice, and matte paper napkins crisp while
+    //    allowing genuine specular/overexposed light sources to bloom naturally.
     std::vector<uint8_t> mask(static_cast<size_t>(sw) * sh, 0);
     const uint8_t *sbase = src.pixels.data();
     const size_t sstride = static_cast<size_t>(w) * 3u;
@@ -413,9 +428,10 @@ RgbImage build_glow_single_pass(const RgbImage &src,
                 uint8_t lr, lg, lb;
                 eval_lut_trilinear(lut, r, g, b, lr, lg, lb);
                 int luma = (77 * lr + 150 * lg + 29 * lb + 128) >> 8;
-                if (luma >= thresh) {
-                    int m = (luma - thresh) * 255 / span;
-                    mrow[gx] = static_cast<uint8_t>(m > 255 ? 255 : m);
+                if (luma > thresh) {
+                    const int t_q8 = std::min(256, ((luma - thresh) * 256 + span / 2) / span);
+                    const int quad_m = (t_q8 * t_q8 * 255 + 32768) >> 16;  // t^2 in [0..255]
+                    mrow[gx] = static_cast<uint8_t>(quad_m > 255 ? 255 : quad_m);
                 }
             }
         }
@@ -437,37 +453,94 @@ RgbImage build_glow_single_pass(const RgbImage &src,
         for (auto &th : pool) th.join();
     }
 
-    // 2. 3-pass separable O(1) box blur on single-channel mask (approximates Gaussian sigma ~2px at 1/4 scale).
-    const int radius = std::max(1, static_cast<int>(std::lround(std::max(w, h) / 1600.0)));
+    // 2a. Layer 1 — Tight red-orange film halation (3-pass box blur at 1/4 scale, sigma ~9.8px at 8MP).
+    const int r_hal = std::max(1, static_cast<int>(std::lround(std::max(w, h) / 1600.0)));
     std::vector<uint8_t> tmp(mask.size());
-    std::vector<uint8_t> blurred(mask.size());
-    box_blur_1ch_pass(mask.data(), tmp.data(), blurred.data(), static_cast<int>(sw), static_cast<int>(sh), radius, nthreads);
-    box_blur_1ch_pass(blurred.data(), tmp.data(), mask.data(), static_cast<int>(sw), static_cast<int>(sh), radius, nthreads);
-    box_blur_1ch_pass(mask.data(), tmp.data(), blurred.data(), static_cast<int>(sw), static_cast<int>(sh), radius, nthreads);
+    std::vector<uint8_t> hal(mask.size());
+    std::vector<uint8_t> hal_tmp(mask.size());
+    box_blur_1ch_pass(mask.data(), tmp.data(), hal.data(), static_cast<int>(sw), static_cast<int>(sh), r_hal, nthreads);
+    box_blur_1ch_pass(hal.data(), tmp.data(), hal_tmp.data(), static_cast<int>(sw), static_cast<int>(sh), r_hal, nthreads);
+    box_blur_1ch_pass(hal_tmp.data(), tmp.data(), hal.data(), static_cast<int>(sw), static_cast<int>(sh), r_hal, nthreads);
 
-    // 3. Expand single-channel blurred highlight mask into RGB glow.
+    // 2b. Layer 2 — Soft wide atmospheric bloom (1/8-scale 3-pass box blur, sigma ~48px at 8MP, <1.5 ms).
+    std::vector<uint8_t> bloom(mask.size());
+    if (sw >= 16u && sh >= 16u) {
+        const uint32_t bw = sw / 2u;
+        const uint32_t bh = sh / 2u;
+        std::vector<uint8_t> m8(static_cast<size_t>(bw) * bh);
+        for (uint32_t y = 0; y < bh; ++y) {
+            const uint8_t *r0 = mask.data() + static_cast<size_t>(y * 2u) * sw;
+            const uint8_t *r1 = r0 + sw;
+            uint8_t *dst = m8.data() + static_cast<size_t>(y) * bw;
+            for (uint32_t x = 0; x < bw; ++x) {
+                const uint32_t sx = x * 2u;
+                dst[x] = static_cast<uint8_t>((static_cast<uint32_t>(r0[sx]) + r0[sx + 1u] +
+                                               r1[sx] + r1[sx + 1u] + 2u) >> 2);
+            }
+        }
+        const int r_bloom = std::max(2, static_cast<int>(std::lround(std::max(w, h) / 640.0)));
+        std::vector<uint8_t> btmp(m8.size()), b1(m8.size()), b2(m8.size());
+        box_blur_1ch_pass(m8.data(), btmp.data(), b1.data(), static_cast<int>(bw), static_cast<int>(bh), r_bloom, nthreads);
+        box_blur_1ch_pass(b1.data(), btmp.data(), b2.data(), static_cast<int>(bw), static_cast<int>(bh), r_bloom, nthreads);
+        box_blur_1ch_pass(b2.data(), btmp.data(), b1.data(), static_cast<int>(bw), static_cast<int>(bh), r_bloom, nthreads);
+
+        // Bilinear upsample 1/8 -> 1/4
+        for (uint32_t y = 0; y < sh; ++y) {
+            const double fy = (static_cast<double>(y) + 0.5) * (static_cast<double>(bh) / static_cast<double>(sh)) - 0.5;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(bh) - 1);
+            const int y1 = std::min(y0 + 1, static_cast<int>(bh) - 1);
+            const int wy = std::clamp(static_cast<int>(std::lround((fy - y0) * 256.0)), 0, 256);
+            const int iwy = 256 - wy;
+            const uint8_t *br0 = b1.data() + static_cast<size_t>(y0) * bw;
+            const uint8_t *br1 = b1.data() + static_cast<size_t>(y1) * bw;
+            uint8_t *drow = bloom.data() + static_cast<size_t>(y) * sw;
+            for (uint32_t x = 0; x < sw; ++x) {
+                const double fx = (static_cast<double>(x) + 0.5) * (static_cast<double>(bw) / static_cast<double>(sw)) - 0.5;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(bw) - 1);
+                const int x1 = std::min(x0 + 1, static_cast<int>(bw) - 1);
+                const int wx = std::clamp(static_cast<int>(std::lround((fx - x0) * 256.0)), 0, 256);
+                const int iwx = 256 - wx;
+                const int top = (br0[x0] * iwx + br0[x1] * wx) >> 8;
+                const int bot = (br1[x0] * iwx + br1[x1] * wx) >> 8;
+                drow[x] = static_cast<uint8_t>((top * iwy + bot * wy + 128) >> 8);
+            }
+        }
+    } else {
+        bloom = hal;
+    }
+
+    // 3. Combine Layer 1 (tight brick-red halation) + Layer 2 (gentle wide bloom) into single RGB glow texture.
     // AGENTS.md §4: Monochrome LUTs strictly get neutral silver glow (v, v, v);
-    // color LUTs get warm orange-red halation (1.0, 0.72, 0.42).
+    // color LUTs get distinct brick/vermilion halation (1.0, 0.28, 0.09) + subtle warm bloom (1.0, 0.90, 0.78).
     glow.w = sw;
     glow.h = sh;
     glow.pixels.resize(static_cast<size_t>(sw) * sh * 3u);
-    const int str_q = std::clamp(static_cast<int>(std::lround(static_cast<double>(strength) * 256.0)), 0, 512);
+    const float str = std::clamp(strength, 0.0f, 2.0f);
     const size_t total = static_cast<size_t>(sw) * sh;
     uint8_t *out = glow.pixels.data();
 
     if (lut.is_monochrome) {
+        const float w_hal = str * 0.65f;
+        const float w_blm = str * 0.41f;
         for (size_t i = 0; i < total; ++i) {
-            uint8_t v = clamp_u8((static_cast<int>(blurred[i]) * str_q + 128) >> 8);
-            out[i * 3 + 0] = v;
-            out[i * 3 + 1] = v;
-            out[i * 3 + 2] = v;
+            const float v = static_cast<float>(hal[i]) * w_hal + static_cast<float>(bloom[i]) * w_blm;
+            const uint8_t q = clamp_u8(static_cast<int>(v + 0.5f));
+            out[i * 3 + 0] = q;
+            out[i * 3 + 1] = q;
+            out[i * 3 + 2] = q;
         }
     } else {
+        const float w_hal = str;          // default 0.34
+        const float w_blm = str * 0.40f;  // default ~0.136
         for (size_t i = 0; i < total; ++i) {
-            int v = std::min(255, (static_cast<int>(blurred[i]) * str_q + 128) >> 8);
-            out[i * 3 + 0] = static_cast<uint8_t>(v);
-            out[i * 3 + 1] = static_cast<uint8_t>((v * 184 + 128) >> 8);  // 0.72
-            out[i * 3 + 2] = static_cast<uint8_t>((v * 108 + 128) >> 8);  // 0.42
+            // Core protection: full crisp red-orange halation bleeding onto dark/mid edges,
+            // tapered by 55% inside already-clipped white interiors to prevent R-only clipping rings.
+            const float edge_wt = 1.0f - 0.55f * (static_cast<float>(mask[i]) * (1.0f / 255.0f));
+            const float hs = static_cast<float>(hal[i]) * edge_wt * w_hal;
+            const float bs = static_cast<float>(bloom[i]) * w_blm;
+            out[i * 3 + 0] = clamp_u8(static_cast<int>(hs * 1.00f + bs * 1.00f + 0.5f));
+            out[i * 3 + 1] = clamp_u8(static_cast<int>(hs * 0.28f + bs * 0.90f + 0.5f));
+            out[i * 3 + 2] = clamp_u8(static_cast<int>(hs * 0.09f + bs * 0.78f + 0.5f));
         }
     }
     return glow;
@@ -475,13 +548,36 @@ RgbImage build_glow_single_pass(const RgbImage &src,
 
 const std::array<int8_t, kGrainPeriod * kGrainPeriod> &grain_noise_table() noexcept {
     static const std::array<int8_t, kGrainPeriod * kGrainPeriod> table = [] {
-        std::array<int8_t, kGrainPeriod * kGrainPeriod> t{};
+        // 1. Generate periodic 251x251 triangular zero-mean monochrome noise
+        std::array<double, kGrainPeriod * kGrainPeriod> raw{};
         for (int y = 0; y < kGrainPeriod; ++y) {
             for (int x = 0; x < kGrainPeriod; ++x) {
-                double h1 = vc4_hash(x, y);
-                double h2 = vc4_hash(x + 17, y + 31);
-                double tri = (h1 + h2) - 1.0;  // [-1.0, +1.0] triangular
-                int q = std::clamp(static_cast<int>(std::lround(tri * 127.0)), -127, 127);
+                const double h1 = vc4_hash(x, y);
+                const double h2 = vc4_hash(x + 17, y + 31);
+                raw[static_cast<size_t>(y) * kGrainPeriod + x] = (h1 + h2) - 1.0;  // [-1.0, +1.0]
+            }
+        }
+        // 2. Apply periodic 3x3 Gaussian clump filter ([1 2 1; 2 4 2; 1 2 1] / 16, sigma ~0.71px -> ~1.35x clump)
+        //    and restore RMS variance (x1.95) for authentic silver-halide grain texture at zero runtime cost.
+        std::array<int8_t, kGrainPeriod * kGrainPeriod> t{};
+        for (int y = 0; y < kGrainPeriod; ++y) {
+            const int ym = (y + kGrainPeriod - 1) % kGrainPeriod;
+            const int yp = (y + 1) % kGrainPeriod;
+            for (int x = 0; x < kGrainPeriod; ++x) {
+                const int xm = (x + kGrainPeriod - 1) % kGrainPeriod;
+                const int xp = (x + 1) % kGrainPeriod;
+                const double s =
+                    1.0 * raw[static_cast<size_t>(ym) * kGrainPeriod + xm] +
+                    2.0 * raw[static_cast<size_t>(ym) * kGrainPeriod + x] +
+                    1.0 * raw[static_cast<size_t>(ym) * kGrainPeriod + xp] +
+                    2.0 * raw[static_cast<size_t>(y) * kGrainPeriod + xm] +
+                    4.0 * raw[static_cast<size_t>(y) * kGrainPeriod + x] +
+                    2.0 * raw[static_cast<size_t>(y) * kGrainPeriod + xp] +
+                    1.0 * raw[static_cast<size_t>(yp) * kGrainPeriod + xm] +
+                    2.0 * raw[static_cast<size_t>(yp) * kGrainPeriod + x] +
+                    1.0 * raw[static_cast<size_t>(yp) * kGrainPeriod + xp];
+                const double clumped = (s / 16.0) * 1.95;
+                const int q = std::clamp(static_cast<int>(std::lround(clumped * 127.0)), -127, 127);
                 t[static_cast<size_t>(y) * kGrainPeriod + x] = static_cast<int8_t>(q);
             }
         }

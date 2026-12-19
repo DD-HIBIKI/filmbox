@@ -47,6 +47,7 @@ static void test_filmbox_091_compat() {
     assert(s.colour_fix == 2);
     assert(s.render == "auto");
     assert(s.date_stamp == true);
+    assert(s.date_stamp_hdr_glow == false);
     assert(s.roll_number == 1);
     assert(s.roll_exp == 0);
     assert(s.quick_review == true);
@@ -67,12 +68,13 @@ static void test_filmbox_091_compat() {
     s.render = "gpu";
     s.zoom = 1.5;
     s.date_stamp = false;
+    s.date_stamp_hdr_glow = true;
     s.roll_number = 3;
     s.roll_exp = 27;
     s.quick_review = false;
     s.quick_review_ms = 2000;
     s.view_framing = "wide";
-    s.ev = -1.5;
+    s.ev = -4.0 / 3.0;
     s.wb_mode = 3;
     s.wb_shift_r = 2;
     s.wb_shift_b = -3;
@@ -88,12 +90,13 @@ static void test_filmbox_091_compat() {
     assert(s2.clean_ui == true);
     assert(s2.lut_full_res == true);
     assert(s2.date_stamp == false);
+    assert(s2.date_stamp_hdr_glow == true);
     assert(s2.roll_number == 3);
     assert(s2.roll_exp == 27);
     assert(s2.quick_review == false);
     assert(s2.quick_review_ms == 2000);
     assert(s2.view_framing == "wide");
-    assert(std::abs(s2.ev - (-1.5)) < 1e-6);
+    assert(std::abs(s2.ev - (-4.0 / 3.0)) < 1e-6);
     assert(s2.wb_mode == 3);
     assert(s2.wb_shift_r == 2);
     assert(s2.wb_shift_b == -3);
@@ -197,8 +200,57 @@ static void test_debounce() {
     assert(!d.pending());
 }
 
+static void test_ev_third_stop_compat() {
+    assert(fb::kEvChoices.size() == 13u);
+    assert(fb::kEvZeroIndex == 6u);
+    assert(std::abs(fb::kEvChoices[fb::kEvZeroIndex]) < 1e-9);
+
+    const std::array<const char *, 13> expected_labels{
+        "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3",
+        "0.0",
+        "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0"
+    };
+    for (size_t i = 0; i < fb::kEvChoices.size(); ++i) {
+        assert(fb::format_ev_value(fb::kEvChoices[i]) == expected_labels[i]);
+        assert(fb::nearest_ev_index(fb::kEvChoices[i]) == i);
+    }
+
+    // Legacy 0.5 EV & rounded JSON 1- or 2-decimal values snap cleanly and symmetrically
+    std::vector<std::string> filters = {"NORMAL"};
+    auto parse_ev = [&](const std::string &val) {
+        return fb::parse_settings_json("{\"ev\": " + val + "}", filters).ev;
+    };
+    assert(std::abs(parse_ev("-0.33") - (-1.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("-0.3") - (-1.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("0.67") - (2.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("0.7") - (2.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("-0.5") - (-2.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("0.5") - (2.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("-1.5") - (-5.0 / 3.0)) < 1e-6);
+    assert(std::abs(parse_ev("1.5") - (5.0 / 3.0)) < 1e-6);
+    // Out-of-range / corrupt values fall back to default 0.0
+    assert(std::abs(parse_ev("9.9") - 0.0) < 1e-6);
+    assert(std::abs(parse_ev("-3.5") - 0.0) < 1e-6);
+
+    // Save/reload idempotence for fractional 1/3 EV values (no unnecessary SD writes)
+    fs::path tmp_dir = fs::temp_directory_path() / "fb_native_ev_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir);
+    fs::path cfg = tmp_dir / "settings.json";
+    fb::Settings s;
+    s.ev = -1.0 / 3.0;
+    assert(fb::save_settings(cfg, s) == true);
+    assert(fb::save_settings(cfg, s) == false);
+    auto reloaded = fb::load_settings(cfg, filters);
+    assert(std::abs(reloaded.ev - (-1.0 / 3.0)) < 1e-6);
+    assert(fb::save_settings(cfg, reloaded) == false);
+    fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
     test_filmbox_091_compat();
+    test_ev_third_stop_compat();
     test_validation_and_corrupt_json();
     test_atomic_save_and_paths();
     test_debounce();

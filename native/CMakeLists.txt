@@ -103,6 +103,6 @@ add_test(NAME imu_tests COMMAND imu_tests)
 if(WIN32)
   set(FB_TEST_TMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
   file(MAKE_DIRECTORY "${FB_TEST_TMP_DIR}")
-  set_tests_properties(settings_tests lut_tests imu_tests PROPERTIES
+  set_tests_properties(settings_tests lut_tests hdr_tests imu_tests PROPERTIES
     ENVIRONMENT "TEMP=${FB_TEST_TMP_DIR};TMP=${FB_TEST_TMP_DIR}")
 endif()

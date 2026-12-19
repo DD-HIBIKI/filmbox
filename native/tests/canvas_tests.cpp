@@ -98,10 +98,12 @@ static void test_ui_screens_smoke() {
                          frame.data(), 320, 170, false);
     fb::draw_mode_menu(c, fb::Mode::Photo, 0);
     fb::draw_settings_menu(c, s, 0, true);
+    s.date_stamp_hdr_glow = true;
+    fb::draw_settings_menu(c, s, fb::kSetDateHdrGlow, true);
     fb::draw_settings_menu(c, s, fb::kSetLevelGuide, false);  // NO IMU state
     fb::draw_settings_menu(c, s, fb::kSettingsItemCount - 1, true);
     assert(fb::Canvas::text3_width("FILMBOX") > 20);
-    assert(fb::kSettingsItemCount == 16);
+    assert(fb::kSettingsItemCount == 17);
     assert(fb::kShortcutCount == 23);
 
     // Line & circle clipping primitives must never write outside clip rect
@@ -230,20 +232,20 @@ static void test_audio_and_quartz_date() {
     }
     assert(hot_orange > 120);
 
-    // Also legible on bright white background
+    // Also legible on bright white background (ROI-adaptive deep crimson-vermilion for high contrast)
     fb::RgbImage bright;
     bright.w = 640;
     bright.h = 480;
     bright.pixels.assign(static_cast<size_t>(bright.w) * bright.h * 3u, 245);
     assert(fb::apply_quartz_date_stamp(bright, "'26 12 04"));
-    int bright_orange = 0;
+    int bright_crimson = 0;
     for (uint32_t y = 400; y < 475; ++y) {
         for (uint32_t x = 420; x < 630; ++x) {
             const uint8_t *p = bright.pixels.data() + (static_cast<size_t>(y) * bright.w + x) * 3u;
-            if (p[0] >= 230 && p[2] < 120) ++bright_orange;
+            if (p[0] >= 180 && p[0] > p[1] + 100 && p[2] < 80) ++bright_crimson;
         }
     }
-    assert(bright_orange > 120);
+    assert(bright_crimson > 120);
 }
 
 int main() {

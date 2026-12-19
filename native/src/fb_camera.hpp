@@ -36,12 +36,24 @@ struct VideoFrame {
 };
 
 struct HdrBracketData {
-    RgbImage dark_small;          // 1/4-scale (~820x616) -2 EV dark frame aligned to cropped still FOV
-    double actual_stops = 0.0;    // measured log2((exp0*gain0)/(exp_dark*gain_dark))
+    RgbImage dark_small;              // 1/4-scale (~820x616) -2 EV dark frame aligned to cropped still FOV
+    double actual_stops = 0.0;        // measured log2((exp0*gain0)/(exp_dark*gain_dark))
+    double actual_stops_total = 0.0;  // measured log2((exp0*gain0*dg0)/(exp_dark*gain_dark*dg_dark))
     double bracket_ms = 0.0;
     int bracket_frames = 0;
     int32_t dark_exposure_us = 0;
     float dark_analogue_gain = 0.0f;
+    float dark_digital_gain = 0.0f;
+    float dark_colour_gains[2]{0.0f, 0.0f};
+    int32_t dark_colour_temp = 0;
+    float dark_lux = 0.0f;
+    // 0 EV still frame metadata snapshot (for diagnostics / HDR raw dump)
+    int32_t ev0_exposure_us = 0;
+    float ev0_analogue_gain = 0.0f;
+    float ev0_digital_gain = 0.0f;
+    float ev0_colour_gains[2]{0.0f, 0.0f};
+    int32_t ev0_colour_temp = 0;
+    float ev0_lux = 0.0f;
 };
 
 struct StillCaptureResult {

@@ -123,11 +123,19 @@ void main() {
     }
 
     if (grainAmp > 0.0) {
-        vec2 px = blockOrigin + vUv * blockSize;
-        float n1 = (hash(px) + hash(px + vec2(17.0, 31.0))) - 1.0;
+        vec2 gp = (blockOrigin + vUv * blockSize) * 0.75;
+        vec2 gi = floor(gp);
+        vec2 gf = gp - gi;
+        gf = gf * gf * (3.0 - 2.0 * gf);
+        float n00 = (hash(gi) + hash(gi + vec2(17.0, 31.0))) - 1.0;
+        float n10 = (hash(gi + vec2(1.0, 0.0)) + hash(gi + vec2(18.0, 31.0))) - 1.0;
+        float n01 = (hash(gi + vec2(0.0, 1.0)) + hash(gi + vec2(17.0, 32.0))) - 1.0;
+        float n11 = (hash(gi + vec2(1.0, 1.0)) + hash(gi + vec2(18.0, 32.0))) - 1.0;
+        float n1 = mix(mix(n00, n10, gf.x), mix(n01, n11, gf.x), gf.y) * 1.45;
         float luma = dot(col, vec3(0.299, 0.587, 0.114));
-        float w = clamp(1.35 - luma * 1.5, 0.15, 1.0);
-        col += n1 * grainAmp * w;
+        float toe = 0.18 + 0.82 * smoothstep(0.0, 0.18, luma);
+        float hi = clamp(1.35 - luma * 1.45, 0.10, 1.0);
+        col += n1 * grainAmp * (toe * hi);
     }
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -1038,6 +1039,37 @@ int main(int argc, char **argv) {
                     preset.w, preset.h, settings.zoom, opt.ae_budget_ms,
                     [&](fb::RgbImage &img, const fb::HdrBracketData &hdr_b) {
                         dev_stage.store(1, std::memory_order_relaxed);
+                        // Optional env-gated lossless PPM + metadata dump for HDR/halation calibration
+                        // (zero overhead when FILMBOX_DUMP_HDR_RAW is unset).
+                        const char *hdr_dump_env = std::getenv("FILMBOX_DUMP_HDR_RAW");
+                        const bool do_hdr_dump = (hdr_dump_env != nullptr && *hdr_dump_env != '\0');
+                        fs::path hdr_dump_dir;
+                        std::string hdr_dump_stem;
+                        fb::HdrRawDiagStats hdr_diag{};
+                        double hdr_dump_ms = 0.0;
+                        if (do_hdr_dump) {
+                            const auto t_dmp = steady_clock::now();
+                            try {
+                                hdr_dump_dir = fs::path(hdr_dump_env);
+                                hdr_dump_stem = dest.stem().string();
+                                hdr_diag = fb::compute_hdr_raw_diag_stats(img, hdr_b.dark_small);
+                                fb::write_ppm_p6(img, hdr_dump_dir / (hdr_dump_stem + "_raw0.ppm"));
+                                if (!hdr_b.dark_small.empty()) {
+                                    fb::write_ppm_p6(hdr_b.dark_small, hdr_dump_dir / (hdr_dump_stem + "_dark.ppm"));
+                                }
+                            } catch (const std::exception &e) {
+                                fb::log_event("HDR_DUMP", std::string("ppm write failed: ") + e.what());
+                            }
+                            hdr_dump_ms += ms_since(t_dmp);
+                        }
+                        // Snapshot 1/4-scale pre-LUT raw0 BEFORE render_lut() / colour_fix mutates `img`,
+                        // so Ultra HDR Gain Map compares raw0 vs -2 EV dark in the exact same IMX219 ISP domain!
+                        fb::RgbImage raw0_small;
+                        if (settings.ultra_hdr) {
+                            const uint32_t gw = !hdr_b.dark_small.empty() ? hdr_b.dark_small.w : std::max<uint32_t>(32u, img.w / 4u);
+                            const uint32_t gh = !hdr_b.dark_small.empty() ? hdr_b.dark_small.h : std::max<uint32_t>(24u, img.h / 4u);
+                            raw0_small = fb::downsample_rgb_box(img, gw, gh, 4);
+                        }
                         if (lut_path) {
                             film_res = film_renderer.render_lut(
                                 img, *lut_path, settings.colour_fix, settings.render,
@@ -1052,14 +1084,117 @@ int main(int argc, char **argv) {
                                               : "none";
                         }
                         if (settings.ultra_hdr) {
-                            // Compute ISO 21496-1 Gain Map BEFORE Quartz Date Stamp so date digits stay crisp SDR!
+                            // Compute aligned, edge-preserving ISO 21496-1 Gain Map BEFORE Quartz Date Stamp
                             const auto t_gm = steady_clock::now();
-                            gm_res = fb::compute_hdr_gain_map(img, hdr_b.dark_small, hdr_b.actual_stops);
+                            const double eff_stops = (hdr_b.actual_stops_total >= 0.6)
+                                                         ? hdr_b.actual_stops_total
+                                                         : hdr_b.actual_stops;
+                            gm_res = fb::compute_hdr_gain_map(img, hdr_b.dark_small, eff_stops,
+                                                              raw0_small, lut_path.has_value());
+                            raw0_small = {};
                             gm_ms = ms_since(t_gm);
+                        }
+                        if (do_hdr_dump) {
+                            const auto t_meta = steady_clock::now();
+                            try {
+                                fs::create_directories(hdr_dump_dir);
+                                const fs::path meta_path = hdr_dump_dir / (hdr_dump_stem + "_meta.txt");
+                                std::ofstream mf(meta_path, std::ios::binary | std::ios::trunc);
+                                mf << std::fixed << std::setprecision(4)
+                                   << "stem=" << hdr_dump_stem << "\n"
+                                   << "dest=" << dest.string() << "\n"
+                                   << "filter=" << settings.filter << "\n"
+                                   << "engine=" << used_engine << "\n"
+                                   << "colour_fix=" << settings.colour_fix << "\n"
+                                   << "ev=" << fb::format_ev_value(settings.ev) << "\n"
+                                   << "wb_mode=" << fb::kWbModeShort[static_cast<size_t>(std::clamp(settings.wb_mode, 0, 5))] << "\n"
+                                   << "wb_shift=" << settings.wb_shift_r << "," << settings.wb_shift_b << "\n"
+                                   << "ultra_hdr=" << (settings.ultra_hdr ? 1 : 0) << "\n"
+                                   << "date_stamp=" << (settings.date_stamp ? 1 : 0) << "\n"
+                                   << "date_stamp_hdr_glow=" << (settings.date_stamp_hdr_glow ? 1 : 0) << "\n"
+                                   << "zoom=" << settings.zoom << "\n"
+                                   << "raw0_size=" << img.w << "x" << img.h << "\n"
+                                   << "dark_size=" << hdr_b.dark_small.w << "x" << hdr_b.dark_small.h << "\n"
+                                   << "ev0_exposure_us=" << hdr_b.ev0_exposure_us << "\n"
+                                   << "ev0_analogue_gain=" << hdr_b.ev0_analogue_gain << "\n"
+                                   << "ev0_digital_gain=" << hdr_b.ev0_digital_gain << "\n"
+                                   << "ev0_colour_gains=" << hdr_b.ev0_colour_gains[0] << "," << hdr_b.ev0_colour_gains[1] << "\n"
+                                   << "ev0_colour_temp=" << hdr_b.ev0_colour_temp << "\n"
+                                   << "ev0_lux=" << hdr_b.ev0_lux << "\n"
+                                   << "dark_bracket_frames=" << hdr_b.bracket_frames << "\n"
+                                   << "dark_bracket_ms=" << hdr_b.bracket_ms << "\n"
+                                   << "dark_exposure_us=" << hdr_b.dark_exposure_us << "\n"
+                                   << "dark_analogue_gain=" << hdr_b.dark_analogue_gain << "\n"
+                                   << "dark_digital_gain=" << hdr_b.dark_digital_gain << "\n"
+                                   << "dark_colour_gains=" << hdr_b.dark_colour_gains[0] << "," << hdr_b.dark_colour_gains[1] << "\n"
+                                   << "dark_colour_temp=" << hdr_b.dark_colour_temp << "\n"
+                                   << "dark_lux=" << hdr_b.dark_lux << "\n"
+                                   << "actual_stops_ag=" << hdr_b.actual_stops << "\n"
+                                   << "actual_stops_total=" << hdr_b.actual_stops_total << "\n"
+                                   << "raw0_mean_luma=" << hdr_diag.raw0_mean_luma << "\n"
+                                   << "dark_mean_luma=" << hdr_diag.dark_mean_luma << "\n"
+                                   << "clipped_r250_pct=" << hdr_diag.clipped_r250_pct << "\n"
+                                   << "clipped_g250_pct=" << hdr_diag.clipped_g250_pct << "\n"
+                                   << "clipped_b250_pct=" << hdr_diag.clipped_b250_pct << "\n"
+                                   << "clipped_any250_pct=" << hdr_diag.clipped_any250_pct << "\n"
+                                   << "clipped_all250_pct=" << hdr_diag.clipped_all250_pct << "\n"
+                                   << "clipped_any254_pct=" << hdr_diag.clipped_any254_pct << "\n"
+                                   << "eff_ratio_mid_n=" << hdr_diag.mid_samples << "\n"
+                                   << "eff_ratio_mid_p10=" << hdr_diag.eff_ratio_mid_p10 << "\n"
+                                   << "eff_ratio_mid_p50=" << hdr_diag.eff_ratio_mid_p50 << "\n"
+                                   << "eff_ratio_mid_p90=" << hdr_diag.eff_ratio_mid_p90 << "\n"
+                                   << "eff_ratio_hi_n=" << hdr_diag.hi_samples << "\n"
+                                   << "eff_ratio_hi_p10=" << hdr_diag.eff_ratio_hi_p10 << "\n"
+                                   << "eff_ratio_hi_p50=" << hdr_diag.eff_ratio_hi_p50 << "\n"
+                                   << "eff_ratio_hi_p90=" << hdr_diag.eff_ratio_hi_p90 << "\n"
+                                   << "nearwhite_n=" << hdr_diag.nearwhite_samples << "\n"
+                                   << "y_dark_nearwhite_p50=" << hdr_diag.y_dark_nearwhite_p50 << "\n"
+                                   << "y_dark_nearwhite_p90=" << hdr_diag.y_dark_nearwhite_p90 << "\n"
+                                   << "gm_used_bracket=" << (gm_res.used_bracket ? 1 : 0) << "\n"
+                                   << "gm_shift=" << gm_res.shift_x << "," << gm_res.shift_y << "\n"
+                                   << "gm_eff_ratio=" << gm_res.eff_exp_ratio << "\n"
+                                   << "gm_max_stops=" << gm_res.max_stops << "\n"
+                                   << "gm_mean_gain=" << gm_res.mean_gain << "\n";
+                                mf.close();
+                                hdr_dump_ms += ms_since(t_meta);
+                                std::ostringstream ds;
+                                ds << std::fixed << std::setprecision(3)
+                                   << "dir=" << hdr_dump_dir.string()
+                                   << " stem=" << hdr_dump_stem
+                                   << " ev0=" << hdr_b.ev0_exposure_us << "us/ag" << hdr_b.ev0_analogue_gain
+                                   << "/dg" << hdr_b.ev0_digital_gain
+                                   << "/ct" << hdr_b.ev0_colour_temp
+                                   << "/lux" << std::setprecision(1) << hdr_b.ev0_lux
+                                   << " dark=" << hdr_b.dark_exposure_us << "us/ag" << std::setprecision(3) << hdr_b.dark_analogue_gain
+                                   << "/dg" << hdr_b.dark_digital_gain
+                                   << "/f" << hdr_b.bracket_frames
+                                   << " stops_ag=" << hdr_b.actual_stops
+                                   << " stops_tot=" << hdr_b.actual_stops_total
+                                   << " eff_mid=" << hdr_diag.eff_ratio_mid_p50 << "(n=" << hdr_diag.mid_samples << ")"
+                                   << " eff_hi=" << hdr_diag.eff_ratio_hi_p50 << "(n=" << hdr_diag.hi_samples << ")"
+                                   << " clip250=" << std::setprecision(2) << hdr_diag.clipped_any250_pct << "%"
+                                   << " dump_ms=" << std::setprecision(1) << hdr_dump_ms;
+                                fb::log_event("HDR_DUMP", ds.str());
+                            } catch (const std::exception &e) {
+                                fb::log_event("HDR_DUMP", std::string("meta write failed: ") + e.what());
+                            }
                         }
                         if (settings.date_stamp) {
                             const auto t_dt = steady_clock::now();
-                            (void)fb::apply_quartz_date_stamp(img);
+                            fb::DateStampRect ds_rect{};
+                            if (fb::apply_quartz_date_stamp(img, {}, &ds_rect) &&
+                                settings.ultra_hdr && ds_rect.valid()) {
+                                if (settings.date_stamp_hdr_glow) {
+                                    fb::inject_date_stamp_hdr_glow(gm_res, img.w, img.h,
+                                                                   ds_rect.core_mask.data(),
+                                                                   ds_rect.mask_x0, ds_rect.mask_y0,
+                                                                   ds_rect.mask_w, ds_rect.mask_h,
+                                                                   ds_rect.bg_luma);
+                                } else if (!gm_res.gray.empty()) {
+                                    fb::suppress_gain_map_rect(gm_res, img.w, img.h,
+                                                               ds_rect.x0, ds_rect.y0, ds_rect.x1, ds_rect.y1);
+                                }
+                            }
                             date_ms = ms_since(t_dt);
                         }
                         if (interactive_ritual) {
@@ -1099,12 +1234,15 @@ int main(int argc, char **argv) {
                     << " wbs=" << settings.wb_shift_r << "," << settings.wb_shift_b
                     << " hdr=" << (settings.ultra_hdr ? "on" : "off")
                     << " hdr_brk=" << (gm_res.used_bracket ? 1 : 0)
-                    << " hdr_stops=" << std::fixed << std::setprecision(2) << gm_res.max_stops
+                    << " hdr_shift=" << gm_res.shift_x << "," << gm_res.shift_y
+                    << " hdr_rat=" << std::fixed << std::setprecision(2) << gm_res.eff_exp_ratio
+                    << " hdr_stops=" << std::setprecision(2) << gm_res.max_stops
                     << " hdr_mean=" << std::setprecision(1) << gm_res.mean_gain
                     << " brk_ms=" << cap.hdr_bracket.bracket_ms
                     << " gm_ms=" << gm_ms
                     << " gm_bytes=" << jpg_res.gainmap_bytes
                     << " date=" << (settings.date_stamp ? "on" : "off")
+                    << " date_hdr=" << (settings.date_stamp_hdr_glow ? "on" : "off")
                     << " roll=" << settings.roll_number << ":" << settings.roll_exp << "/36"
                     << " size=" << cap.image.w << "x" << cap.image.h
                     << " raw=" << cap.raw_w << "x" << cap.raw_h
@@ -1419,8 +1557,12 @@ int main(int argc, char **argv) {
                                  code == KEY_SEMICOLON || code == KEY_DOT || code == KEY_COMMA || code == KEY_SLASH ||
                                  code == KEY_W || code == KEY_S || code == KEY_A || code == KEY_D ||
                                  code == KEY_4 || code == KEY_6);
+            const bool is_ev_key = (code == KEY_O || code == KEY_P ||
+                                    code == KEY_MINUS || code == KEY_EQUAL ||
+                                    code == KEY_KPMINUS || code == KEY_KPPLUS);
             if (value != 1 &&
-                !(value == 2 && (overlay == Overlay::LookPicker || overlay == Overlay::SettingsMenu || overlay == Overlay::Help) && is_nav)) {
+                !(value == 2 && (overlay == Overlay::LookPicker || overlay == Overlay::SettingsMenu || overlay == Overlay::Help) && is_nav) &&
+                !(value == 2 && overlay == Overlay::None && is_ev_key)) {
                 return;
             }
 
@@ -1591,38 +1733,36 @@ int main(int argc, char **argv) {
             if (overlay == Overlay::SettingsMenu) {
                 auto step_setting = [&](int dir) {
                     switch (settings_sel) {
-                        case 0:  // ULTRA HDR (ISO 21496-1) ON/OFF
+                        case fb::kSetUltraHdr:  // ULTRA HDR (ISO 21496-1) ON/OFF
                             settings.ultra_hdr = !settings.ultra_hdr;
                             break;
-                        case 1: {  // EV COMP (-2.0 .. +2.0 EV)
+                        case fb::kSetEvComp: {  // EV COMP (-2.0 .. +2.0 EV in 1/3 EV steps)
                             const auto &ch = fb::kEvChoices;
-                            auto it = std::find_if(ch.begin(), ch.end(),
-                                                   [&](double v) { return std::abs(v - settings.ev) < 1e-4; });
-                            size_t idx = (it != ch.end()) ? static_cast<size_t>(it - ch.begin()) : 4u;
-                            int next = std::clamp(static_cast<int>(idx) + (dir > 0 ? 1 : -1),
-                                                  0, static_cast<int>(ch.size()) - 1);
+                            const size_t idx = fb::nearest_ev_index(settings.ev);
+                            const int next = std::clamp(static_cast<int>(idx) + (dir > 0 ? 1 : -1),
+                                                        0, static_cast<int>(ch.size()) - 1);
                             settings.ev = ch[static_cast<size_t>(next)];
                             camera.set_exposure_wb(settings.ev, settings.wb_mode);
                             break;
                         }
-                        case 2: {  // WHITE BAL (AUTO / DAYLIGHT / CLOUDY / TUNGSTEN / FLUOR / INDOOR)
+                        case fb::kSetWhiteBal: {  // WHITE BAL (AUTO / DAYLIGHT / CLOUDY / TUNGSTEN / FLUOR / INDOOR)
                             int n = static_cast<int>(fb::kWbModeNames.size());
                             settings.wb_mode = (settings.wb_mode + n + (dir > 0 ? 1 : -1)) % n;
                             camera.set_exposure_wb(settings.ev, settings.wb_mode);
                             break;
                         }
-                        case 3:  // WB SHIFT R (-4..+4)
+                        case fb::kSetWbShiftR:  // WB SHIFT R (-4..+4)
                             settings.wb_shift_r = std::clamp(settings.wb_shift_r + (dir > 0 ? 1 : -1),
                                                              fb::kWbShiftMin, fb::kWbShiftMax);
                             break;
-                        case 4:  // WB SHIFT B (-4..+4)
+                        case fb::kSetWbShiftB:  // WB SHIFT B (-4..+4)
                             settings.wb_shift_b = std::clamp(settings.wb_shift_b + (dir > 0 ? 1 : -1),
                                                              fb::kWbShiftMin, fb::kWbShiftMax);
                             break;
-                        case 5:  // QUICK REVIEW ON/OFF
+                        case fb::kSetQuickReview:  // QUICK REVIEW ON/OFF
                             settings.quick_review = !settings.quick_review;
                             break;
-                        case 6: {  // REVIEW TIME (0.5S .. 3.0S)
+                        case fb::kSetReviewTime: {  // REVIEW TIME (0.5S .. 3.0S)
                             const auto &ch = fb::kQuickReviewMsChoices;
                             auto it = std::find(ch.begin(), ch.end(), settings.quick_review_ms);
                             size_t idx = (it != ch.end()) ? static_cast<size_t>(it - ch.begin()) : 1u;
@@ -1631,24 +1771,27 @@ int main(int argc, char **argv) {
                             if (!settings.quick_review) settings.quick_review = true;
                             break;
                         }
-                        case 7:  // QUARTZ DATE ON/OFF
+                        case fb::kSetQuartzDate:  // QUARTZ DATE ON/OFF
                             settings.date_stamp = !settings.date_stamp;
                             break;
-                        case 8:  // VIEW FRAMING (4:3 FULL FOV vs WIDE FILL)
+                        case fb::kSetDateHdrGlow:  // DATE HDR GLOW ON/OFF (let Quartz Date emit OLED HDR glow)
+                            settings.date_stamp_hdr_glow = !settings.date_stamp_hdr_glow;
+                            break;
+                        case fb::kSetViewFraming:  // VIEW FRAMING (4:3 FULL FOV vs WIDE FILL)
                             settings.view_framing = (settings.view_framing == "wide") ? "full43" : "wide";
                             camera.set_full43_preview(settings.view_framing != "wide");
                             reset_preview_clocks();
                             break;
-                        case 9:  // X100 SOUND ON/MUTE
+                        case fb::kSetSound:  // X100 SOUND ON/MUTE
                             settings.sound = !settings.sound;
                             sound_engine.set_enabled(settings.sound);
                             break;
-                        case 10: {  // SKY FIX (0..3)
+                        case fb::kSetSkyFix: {  // SKY FIX (0..3)
                             int n = static_cast<int>(fb::kColourFixSkyLift.size());
                             settings.colour_fix = (settings.colour_fix + n + (dir > 0 ? 1 : -1)) % n;
                             break;
                         }
-                        case 11: {  // RENDER ENGINE (auto / gpu / cpu)
+                        case fb::kSetRender: {  // RENDER ENGINE (auto / gpu / cpu)
                             static constexpr std::array<const char *, 3> kEng{"auto", "gpu", "cpu"};
                             size_t idx = (settings.render == "gpu") ? 1u : ((settings.render == "cpu") ? 2u : 0u);
                             idx = (idx + kEng.size() + static_cast<size_t>(dir > 0 ? 1 : -1)) % kEng.size();
@@ -1760,16 +1903,17 @@ int main(int argc, char **argv) {
                 case KEY_KPMINUS:
                 case KEY_KPPLUS: {
                     const auto &ch = fb::kEvChoices;
-                    auto it = std::find_if(ch.begin(), ch.end(),
-                                           [&](double v) { return std::abs(v - settings.ev) < 1e-4; });
-                    size_t idx = (it != ch.end()) ? static_cast<size_t>(it - ch.begin()) : 4u;
+                    const size_t idx = fb::nearest_ev_index(settings.ev);
                     const bool inc = (code == KEY_P || code == KEY_EQUAL || code == KEY_KPPLUS);
-                    int next = std::clamp(static_cast<int>(idx) + (inc ? 1 : -1),
-                                          0, static_cast<int>(ch.size()) - 1);
-                    settings.ev = ch[static_cast<size_t>(next)];
-                    camera.set_exposure_wb(settings.ev, settings.wb_mode);
-                    mark_dirty();
-                    play_dial();
+                    const size_t next = static_cast<size_t>(
+                        std::clamp(static_cast<int>(idx) + (inc ? 1 : -1),
+                                   0, static_cast<int>(ch.size()) - 1));
+                    if (next != idx) {
+                        settings.ev = ch[next];
+                        camera.set_exposure_wb(settings.ev, settings.wb_mode);
+                        mark_dirty();
+                        play_dial();
+                    }
                     set_status("EV COMP: " + fb::format_ev_value(settings.ev) + " EV", 2);
                     break;
                 }

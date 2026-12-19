@@ -65,7 +65,26 @@ inline constexpr std::array<int, 6> kPreviewFpsChoices{12, 15, 20, 24, 25, 30};
 inline constexpr std::array<double, 4> kZoomChoices{1.0, 1.5, 2.0, 3.0};
 inline constexpr std::array<double, 4> kColourFixSkyLift{0.00, 0.12, 0.20, 0.28};
 inline constexpr std::array<int, 5> kQuickReviewMsChoices{500, 1000, 1500, 2000, 3000};
-inline constexpr std::array<double, 9> kEvChoices{-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0};
+inline constexpr std::array<double, 13> kEvChoices{
+    -2.0, -5.0 / 3.0, -4.0 / 3.0, -1.0, -2.0 / 3.0, -1.0 / 3.0,
+    0.0,
+    1.0 / 3.0, 2.0 / 3.0, 1.0, 4.0 / 3.0, 5.0 / 3.0, 2.0
+};
+inline constexpr size_t kEvZeroIndex = kEvChoices.size() / 2u;  // 6 (0.0 EV)
+
+// Snap any finite EV in [-2.0, +2.0] to the nearest 1/3 EV index (symmetric for legacy ±0.5/±1.5 and ±0.33/±0.67).
+inline size_t nearest_ev_index(double ev) noexcept {
+    if (!std::isfinite(ev)) return kEvZeroIndex;
+    const double clamped = std::clamp(ev, kEvChoices.front(), kEvChoices.back());
+    const int steps = static_cast<int>(std::lround(clamped * 3.0));
+    const int idx = std::clamp(static_cast<int>(kEvZeroIndex) + steps,
+                               0, static_cast<int>(kEvChoices.size()) - 1);
+    return static_cast<size_t>(idx);
+}
+
+inline double snap_ev_choice(double ev) noexcept {
+    return kEvChoices[nearest_ev_index(ev)];
+}
 inline constexpr std::array<const char *, 6> kWbModeNames{
     "AUTO", "DAYLIGHT", "CLOUDY", "TUNGSTEN", "FLUOR", "INDOOR"
 };
@@ -194,12 +213,13 @@ struct Settings {
     int colour_fix = 2;             // 0=OFF, 1=LOW, 2=MED(default), 3=HIGH
     std::string render = "auto";    // "auto" | "gpu" | "cpu" (Phase 2 §4)
     bool date_stamp = true;         // Analog orange-red Quartz Date Stamp (default ON)
+    bool date_stamp_hdr_glow = false;  // Let Quartz Date glow in Ultra HDR Gain Map (default OFF = crisp SDR)
     int roll_number = 1;            // Current 35mm film roll number (#01, #02, ...)
     int roll_exp = 0;               // Exposures shot on current roll (0..36)
     bool quick_review = true;       // Post-shot developed photo review (default ON)
     int quick_review_ms = 1000;     // Quick Review duration in ms (default 1000 = 1.0s)
     std::string view_framing = "full43";  // "full43" (true 4:3 full FOV) | "wide" (320x170 fill)
-    double ev = 0.0;                // Exposure compensation (-2.0..+2.0 EV in 0.5 EV steps)
+    double ev = 0.0;                // Exposure compensation (-2.0..+2.0 EV in 1/3 EV steps)
     int wb_mode = 0;                // 0=AUTO, 1=DAYLIGHT, 2=CLOUDY, 3=TUNGSTEN, 4=FLUOR, 5=INDOOR
     int wb_shift_r = 0;             // Fujifilm Red-Cyan WB shift (-4..+4)
     int wb_shift_b = 0;             // Fujifilm Blue-Amber WB shift (-4..+4)
@@ -457,6 +477,8 @@ inline Settings parse_settings_json(std::string_view json_text,
             }
         } else if (k == "date_stamp") {
             if (auto b = json_detail::parse_bool(raw)) s.date_stamp = *b;
+        } else if (k == "date_stamp_hdr_glow") {
+            if (auto b = json_detail::parse_bool(raw)) s.date_stamp_hdr_glow = *b;
         } else if (k == "roll_number") {
             if (auto n = json_detail::parse_strict_int(raw); n && *n >= 1 && *n <= 999) {
                 s.roll_number = *n;
@@ -479,13 +501,8 @@ inline Settings parse_settings_json(std::string_view json_text,
                 s.view_framing = *sv;
             }
         } else if (k == "ev") {
-            if (auto v = json_detail::parse_strict_double(raw)) {
-                for (double allowed : kEvChoices) {
-                    if (std::abs(*v - allowed) < 1e-4) {
-                        s.ev = allowed;
-                        break;
-                    }
-                }
+            if (auto v = json_detail::parse_strict_double(raw); v && *v >= -2.05 && *v <= 2.05) {
+                s.ev = snap_ev_choice(*v);
             }
         } else if (k == "wb_mode") {
             if (auto n = json_detail::parse_strict_int(raw);
@@ -532,6 +549,17 @@ inline std::string serialize_settings_json(const Settings &s) {
         return buf;
     };
 
+    auto fmt_ev = [](double v) -> std::string {
+        char buf[32];
+        const double snapped = snap_ev_choice(v);
+        if (std::abs(snapped - std::round(snapped)) < 1e-4) {
+            std::snprintf(buf, sizeof(buf), "%.1f", std::abs(snapped) < 1e-4 ? 0.0 : snapped);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.2f", snapped);
+        }
+        return buf;
+    };
+
     std::ostringstream os;
     os << "{\n";
     os << "  \"sound\": " << (s.sound ? "true" : "false") << ",\n";
@@ -548,12 +576,13 @@ inline std::string serialize_settings_json(const Settings &s) {
     os << "  \"render\": " << json_detail::escape_json_string(s.render) << ",\n";
     os << "  \"ui_view\": " << json_detail::escape_json_string(s.ui_view) << ",\n";
     os << "  \"date_stamp\": " << (s.date_stamp ? "true" : "false") << ",\n";
+    os << "  \"date_stamp_hdr_glow\": " << (s.date_stamp_hdr_glow ? "true" : "false") << ",\n";
     os << "  \"roll_number\": " << s.roll_number << ",\n";
     os << "  \"roll_exp\": " << s.roll_exp << ",\n";
     os << "  \"quick_review\": " << (s.quick_review ? "true" : "false") << ",\n";
     os << "  \"quick_review_ms\": " << s.quick_review_ms << ",\n";
     os << "  \"view_framing\": " << json_detail::escape_json_string(s.view_framing) << ",\n";
-    os << "  \"ev\": " << fmt_zoom(s.ev) << ",\n";
+    os << "  \"ev\": " << fmt_ev(s.ev) << ",\n";
     os << "  \"wb_mode\": " << s.wb_mode << ",\n";
     os << "  \"wb_shift_r\": " << s.wb_shift_r << ",\n";
     os << "  \"wb_shift_b\": " << s.wb_shift_b << ",\n";

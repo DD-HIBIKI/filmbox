@@ -76,6 +76,55 @@ static void test_cube_parse_and_monochrome() {
     assert(col_glow.pixels[0] > col_glow.pixels[1]);
     assert(col_glow.pixels[1] > col_glow.pixels[2]);
 
+    // Verify midtone (180) receives ZERO glow under default adaptive threshold (no midtone haze!)
+    fb::RgbImage mid;
+    mid.w = 64;
+    mid.h = 64;
+    mid.pixels.assign(64u * 64u * 3u, 180);
+    auto mid_glow = fb::build_glow_single_pass(mid, color_lut, 0, -1, fb::kGlowStrength, 2);
+    assert(mid_glow.pixels[0] == 0 && mid_glow.pixels[1] == 0 && mid_glow.pixels[2] == 0);
+
+    // Verify rolled-off film LUT white_luma computation & brick-red halation edge tint
+    {
+        fs::path roll_path = tmp / "rolled_off.cube";
+        std::ofstream out(roll_path);
+        out << "LUT_3D_SIZE 5\n";
+        for (int bi = 0; bi < 5; ++bi) {
+            for (int gi = 0; gi < 5; ++gi) {
+                for (int ri = 0; ri < 5; ++ri) {
+                    double rf = std::min(0.88, static_cast<double>(ri) / 4.0 * 0.88);
+                    double gf = std::min(0.86, static_cast<double>(gi) / 4.0 * 0.86);
+                    double bf = std::min(0.82, static_cast<double>(bi) / 4.0 * 0.82);
+                    out << rf << " " << gf << " " << bf << "\n";
+                }
+            }
+        }
+        out.close();
+        auto roll_lut = fb::load_cube_lut(roll_path);
+        assert(!roll_lut.is_monochrome);
+        assert(roll_lut.white_luma >= 215 && roll_lut.white_luma <= 223);
+
+        // Bright square in dark surround: edge pixel gets distinct red-orange halation rim (R > G > B)
+        fb::RgbImage box;
+        box.w = 128;
+        box.h = 128;
+        box.pixels.assign(128u * 128u * 3u, 15);
+        for (uint32_t y = 40; y < 88; ++y) {
+            for (uint32_t x = 40; x < 88; ++x) {
+                size_t o = (static_cast<size_t>(y) * 128u + x) * 3u;
+                box.pixels[o + 0] = 255;
+                box.pixels[o + 1] = 255;
+                box.pixels[o + 2] = 255;
+            }
+        }
+        auto edge_glow = fb::build_glow_single_pass(box, roll_lut, 0, -1, fb::kGlowStrength, 2);
+        // Outside edge of bright square at 1/4 scale (box is [10..22), check rim at (9, 16))
+        size_t rim = (static_cast<size_t>(16) * 32u + 9u) * 3u;
+        assert(edge_glow.pixels[rim + 0] > 10);
+        assert(edge_glow.pixels[rim + 0] > edge_glow.pixels[rim + 1]);
+        assert(edge_glow.pixels[rim + 1] >= edge_glow.pixels[rim + 2]);
+    }
+
     // Regression test: pure white highlights (255,255,255) through CPU halation screen blend
     // MUST stay white (R,G,B >= 245) and NEVER wrap 256 -> 0 into electric cyan (0,255,255)!
     {
@@ -162,6 +211,50 @@ static void test_grain_table() {
     assert(mn < -80 && mx > 80);
     double mean = static_cast<double>(sum) / static_cast<double>(t.size());
     assert(std::abs(mean) < 5.0);
+
+    // Verify organic clumping introduces positive 1-pixel spatial correlation (unlike raw white noise ~0)
+    double prod = 0.0, sq = 0.0;
+    for (int y = 0; y < 251; ++y) {
+        for (int x = 0; x < 251; ++x) {
+            double a = static_cast<double>(t[static_cast<size_t>(y) * 251u + static_cast<size_t>(x)]);
+            double b = static_cast<double>(t[static_cast<size_t>(y) * 251u + static_cast<size_t>((x + 1) % 251)]);
+            prod += a * b;
+            sq += a * a;
+        }
+    }
+    const double autocorr1 = prod / sq;
+    assert(autocorr1 > 0.30 && autocorr1 < 0.85);
+
+    // Verify luma bell curve rolls off grain in dead shadows (0) compared to midtones (80)
+    fs::path tmp = fs::temp_directory_path() / "fb_native_grain_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    auto id_lut = fb::load_cube_lut(write_test_cube(tmp / "bw_id.cube", 5, true));
+    fs::remove_all(tmp, ec);
+
+    auto measure_grain_mad = [&](uint8_t base) {
+        fb::RgbImage img;
+        img.w = 64;
+        img.h = 64;
+        img.pixels.assign(64u * 64u * 3u, base);
+        fb::render_film_cpu(img, id_lut, 0, /*halation=*/false, fb::kDefaultGrainStrength, 2);
+        double mean_v = 0.0;
+        for (size_t i = 0; i < 64u * 64u; ++i) {
+            mean_v += static_cast<double>(img.pixels[i * 3]);
+        }
+        mean_v /= static_cast<double>(64u * 64u);
+        double mad = 0.0;
+        for (size_t i = 0; i < 64u * 64u; ++i) {
+            mad += std::abs(static_cast<double>(img.pixels[i * 3]) - mean_v);
+        }
+        return mad / static_cast<double>(64u * 64u);
+    };
+    const double mad_dark = measure_grain_mad(4);
+    const double mad_mid = measure_grain_mad(80);
+    const double mad_hi = measure_grain_mad(248);
+    assert(mad_mid > mad_dark * 2.0);
+    assert(mad_mid > mad_hi * 2.0);
 }
 
 int main() {

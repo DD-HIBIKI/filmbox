@@ -109,9 +109,13 @@ void copy_packed_rgb(const uint8_t *src,
         return;
     }
 
+    // Read each uncached CMA DMA-BUF row sequentially once via std::memcpy into a tiny L1-hot
+    // line buffer before reversing / R-B swapping (avoids backwards byte-by-byte DMA reads!).
+    std::vector<uint8_t> line_buf(row_bytes);
     for (uint32_t y = 0; y < h; ++y) {
         const uint32_t sy = rotate_180 ? (h - 1 - y) : y;
-        const uint8_t *srow = src + static_cast<size_t>(sy) * stride;
+        std::memcpy(line_buf.data(), src + static_cast<size_t>(sy) * stride, row_bytes);
+        const uint8_t *srow = line_buf.data();
         uint8_t *drow = dst.data() + static_cast<size_t>(y) * row_bytes;
         if (!rotate_180 && swap_rb) {
             for (uint32_t x = 0; x < w; ++x) {
@@ -205,8 +209,10 @@ void copy_packed_yuv420(const std::vector<std::unique_ptr<MmapRegion>> &planes,
     }
 }
 
-// Direct 1/4-scale RGB888 downsample straight from an 8MP DMA-BUF inside the exact `crop` region
-// matching crop_still_rgb(). Allocates only ~1.5 MB (820x616) instead of a second 24.2 MB buffer!
+// Direct 1/4-scale RGB888 exact box-average downsample straight from an 8MP DMA-BUF inside the exact
+// `crop` region matching crop_still_rgb(). Allocates only ~1.5 MB (820x616) instead of a second 24.2 MB buffer!
+// IMPORTANT: DMA-BUF mmap on VC4/CMA is uncached ARM memory — each source row MUST be copied forward
+// sequentially via std::memcpy into an L1-resident line buffer before horizontal accumulation!
 void copy_downsampled_rgb_crop(const uint8_t *src,
                                size_t src_len,
                                uint32_t w,
@@ -227,36 +233,129 @@ void copy_downsampled_rgb_crop(const uint8_t *src,
     dst.h = gh;
     dst.pixels.resize(static_cast<size_t>(gw) * gh * 3u);
 
-    for (uint32_t gy = 0; gy < gh; ++gy) {
-        const uint32_t cy0 = crop.y + static_cast<uint32_t>(static_cast<uint64_t>(gy) * crop.h / gh);
-        const uint32_t cy1 = std::min(crop.y + crop.h - 1u, cy0 + 1u);
-        const uint32_t sy0 = rotate_180 ? (h - 1u - cy0) : cy0;
-        const uint32_t sy1 = rotate_180 ? (h - 1u - cy1) : cy1;
-        const uint8_t *srow0 = src + static_cast<size_t>(sy0) * stride;
-        const uint8_t *srow1 = src + static_cast<size_t>(sy1) * stride;
-        uint8_t *drow = dst.pixels.data() + static_cast<size_t>(gy) * gw * 3u;
+    const uint32_t phys_x0 = rotate_180 ? (w - (crop.x + crop.w)) : crop.x;
+    const size_t span_bytes = static_cast<size_t>(crop.w) * 3u;
+    std::vector<uint8_t> line_buf(span_bytes);      // ~9.8 KB at 8MP -> stays hot in L1d cache!
+    std::vector<uint32_t> row_acc(static_cast<size_t>(gw) * 3u);
+    const bool exact_4x4 = (crop.w == gw * 4u && crop.h == gh * 4u);
 
+    std::vector<uint32_t> x_starts, x_ends;
+    if (!exact_4x4) {
+        x_starts.resize(gw);
+        x_ends.resize(gw);
         for (uint32_t gx = 0; gx < gw; ++gx) {
-            const uint32_t cx0 = crop.x + static_cast<uint32_t>(static_cast<uint64_t>(gx) * crop.w / gw);
-            const uint32_t cx1 = std::min(crop.x + crop.w - 1u, cx0 + 1u);
-            const uint32_t sx0 = rotate_180 ? (w - 1u - cx0) : cx0;
-            const uint32_t sx1 = rotate_180 ? (w - 1u - cx1) : cx1;
-            const uint8_t *p00 = srow0 + static_cast<size_t>(sx0) * 3u;
-            const uint8_t *p10 = srow0 + static_cast<size_t>(sx1) * 3u;
-            const uint8_t *p01 = srow1 + static_cast<size_t>(sx0) * 3u;
-            const uint8_t *p11 = srow1 + static_cast<size_t>(sx1) * 3u;
+            const uint32_t a = static_cast<uint32_t>(static_cast<uint64_t>(gx) * crop.w / gw);
+            const uint32_t b = std::min(crop.w, std::max(a + 1u, static_cast<uint32_t>(static_cast<uint64_t>(gx + 1u) * crop.w / gw)));
+            x_starts[gx] = a;
+            x_ends[gx] = b;
+        }
+    }
 
-            uint32_t c0 = (static_cast<uint32_t>(p00[0]) + p10[0] + p01[0] + p11[0] + 2u) >> 2;
-            uint32_t c1 = (static_cast<uint32_t>(p00[1]) + p10[1] + p01[1] + p11[1] + 2u) >> 2;
-            uint32_t c2 = (static_cast<uint32_t>(p00[2]) + p10[2] + p01[2] + p11[2] + 2u) >> 2;
-            if (swap_rb) {
-                drow[gx * 3 + 0] = static_cast<uint8_t>(c2);
-                drow[gx * 3 + 1] = static_cast<uint8_t>(c1);
-                drow[gx * 3 + 2] = static_cast<uint8_t>(c0);
+    for (uint32_t gy = 0; gy < gh; ++gy) {
+        const uint32_t cy0 = exact_4x4
+                                 ? (crop.y + gy * 4u)
+                                 : (crop.y + static_cast<uint32_t>(static_cast<uint64_t>(gy) * crop.h / gh));
+        const uint32_t cy1 = exact_4x4
+                                 ? (cy0 + 4u)
+                                 : std::min(crop.y + crop.h,
+                                            std::max(cy0 + 1u, crop.y + static_cast<uint32_t>(static_cast<uint64_t>(gy + 1u) * crop.h / gh)));
+        std::fill(row_acc.begin(), row_acc.end(), 0u);
+        const uint32_t rows_in_band = cy1 - cy0;
+
+        for (uint32_t cy = cy0; cy < cy1; ++cy) {
+            const uint32_t sy = rotate_180 ? (h - 1u - cy) : cy;
+            const uint8_t *srow = src + static_cast<size_t>(sy) * stride + static_cast<size_t>(phys_x0) * 3u;
+            std::memcpy(line_buf.data(), srow, span_bytes);
+
+            if (exact_4x4) {
+                uint32_t *acc = row_acc.data();
+                if (!rotate_180) {
+                    const uint8_t *p = line_buf.data();
+                    for (uint32_t gx = 0; gx < gw; ++gx) {
+                        acc[0] += static_cast<uint32_t>(p[0]) + p[3] + p[6] + p[9];
+                        acc[1] += static_cast<uint32_t>(p[1]) + p[4] + p[7] + p[10];
+                        acc[2] += static_cast<uint32_t>(p[2]) + p[5] + p[8] + p[11];
+                        p += 12;
+                        acc += 3;
+                    }
+                } else {
+                    const uint8_t *lb = line_buf.data();
+                    for (uint32_t gx = 0; gx < gw; ++gx) {
+                        const uint8_t *p = lb + static_cast<size_t>(gw - 1u - gx) * 12u;
+                        acc[0] += static_cast<uint32_t>(p[0]) + p[3] + p[6] + p[9];
+                        acc[1] += static_cast<uint32_t>(p[1]) + p[4] + p[7] + p[10];
+                        acc[2] += static_cast<uint32_t>(p[2]) + p[5] + p[8] + p[11];
+                        acc += 3;
+                    }
+                }
             } else {
-                drow[gx * 3 + 0] = static_cast<uint8_t>(c0);
-                drow[gx * 3 + 1] = static_cast<uint8_t>(c1);
-                drow[gx * 3 + 2] = static_cast<uint8_t>(c2);
+                const uint8_t *lb = line_buf.data();
+                uint32_t *acc = row_acc.data();
+                for (uint32_t gx = 0; gx < gw; ++gx) {
+                    const uint32_t a = x_starts[gx];
+                    const uint32_t b = x_ends[gx];
+                    uint32_t s0 = 0, s1 = 0, s2 = 0;
+                    if (!rotate_180) {
+                        const uint8_t *p = lb + static_cast<size_t>(a) * 3u;
+                        for (uint32_t lx = a; lx < b; ++lx) {
+                            s0 += p[0];
+                            s1 += p[1];
+                            s2 += p[2];
+                            p += 3;
+                        }
+                    } else {
+                        for (uint32_t lx = a; lx < b; ++lx) {
+                            const uint8_t *p = lb + static_cast<size_t>(crop.w - 1u - lx) * 3u;
+                            s0 += p[0];
+                            s1 += p[1];
+                            s2 += p[2];
+                        }
+                    }
+                    acc[0] += s0;
+                    acc[1] += s1;
+                    acc[2] += s2;
+                    acc += 3;
+                }
+            }
+        }
+
+        uint8_t *drow = dst.pixels.data() + static_cast<size_t>(gy) * gw * 3u;
+        const uint32_t *acc = row_acc.data();
+        if (exact_4x4) {
+            for (uint32_t gx = 0; gx < gw; ++gx) {
+                const uint8_t c0 = static_cast<uint8_t>((acc[0] + 8u) >> 4);
+                const uint8_t c1 = static_cast<uint8_t>((acc[1] + 8u) >> 4);
+                const uint8_t c2 = static_cast<uint8_t>((acc[2] + 8u) >> 4);
+                if (swap_rb) {
+                    drow[0] = c2;
+                    drow[1] = c1;
+                    drow[2] = c0;
+                } else {
+                    drow[0] = c0;
+                    drow[1] = c1;
+                    drow[2] = c2;
+                }
+                acc += 3;
+                drow += 3;
+            }
+        } else {
+            for (uint32_t gx = 0; gx < gw; ++gx) {
+                const uint32_t cnt = rows_in_band * (x_ends[gx] - x_starts[gx]);
+                const uint32_t half = cnt / 2u;
+                const uint8_t c0 = static_cast<uint8_t>((acc[0] + half) / cnt);
+                const uint8_t c1 = static_cast<uint8_t>((acc[1] + half) / cnt);
+                const uint8_t c2 = static_cast<uint8_t>((acc[2] + half) / cnt);
+                if (swap_rb) {
+                    drow[0] = c2;
+                    drow[1] = c1;
+                    drow[2] = c0;
+                } else {
+                    drow[0] = c0;
+                    drow[1] = c1;
+                    drow[2] = c2;
+                }
+                acc += 3;
+                drow += 3;
             }
         }
     }
@@ -963,13 +1062,26 @@ StillCaptureResult CameraEngine::capture_still(uint32_t target_w,
         }
         res.ae_wait_ms = elapsed_ms(t_ae);
 
-        // Snapshot ColourGains metadata from the 0 EV frame before reusing request for HDR bracket
+        // Snapshot 0 EV metadata (including ColourGains) before reusing request for HDR bracket
+        res.hdr_bracket.ev0_exposure_us = res.exposure_us;
+        res.hdr_bracket.ev0_analogue_gain = res.analogue_gain;
+        if (auto dg0 = final_req->metadata().get(controls::DigitalGain)) {
+            res.hdr_bracket.ev0_digital_gain = *dg0;
+        }
+        if (auto ct0 = final_req->metadata().get(controls::ColourTemperature)) {
+            res.hdr_bracket.ev0_colour_temp = *ct0;
+        }
+        if (auto lx0 = final_req->metadata().get(controls::Lux)) {
+            res.hdr_bracket.ev0_lux = *lx0;
+        }
         std::array<float, 2> locked_cg{0.0f, 0.0f};
         bool has_locked_cg = false;
         if (auto cg = final_req->metadata().get(controls::ColourGains)) {
             if (cg->size() >= 2u && (*cg)[0] > 0.0f && (*cg)[1] > 0.0f) {
                 locked_cg[0] = (*cg)[0];
                 locked_cg[1] = (*cg)[1];
+                res.hdr_bracket.ev0_colour_gains[0] = locked_cg[0];
+                res.hdr_bracket.ev0_colour_gains[1] = locked_cg[1];
                 has_locked_cg = true;
             }
         }
@@ -1053,6 +1165,28 @@ StillCaptureResult CameraEngine::capture_still(uint32_t target_w,
                                 res.hdr_bracket.actual_stops = std::log2(ratio);
                                 res.hdr_bracket.dark_exposure_us = de;
                                 res.hdr_bracket.dark_analogue_gain = dg;
+                                float ddg = 0.0f;
+                                if (auto g_dig = done->metadata().get(controls::DigitalGain)) ddg = *g_dig;
+                                res.hdr_bracket.dark_digital_gain = ddg;
+                                if (auto cg = done->metadata().get(controls::ColourGains); cg && cg->size() >= 2u) {
+                                    res.hdr_bracket.dark_colour_gains[0] = (*cg)[0];
+                                    res.hdr_bracket.dark_colour_gains[1] = (*cg)[1];
+                                }
+                                if (auto ct = done->metadata().get(controls::ColourTemperature)) {
+                                    res.hdr_bracket.dark_colour_temp = *ct;
+                                }
+                                if (auto lx = done->metadata().get(controls::Lux)) {
+                                    res.hdr_bracket.dark_lux = *lx;
+                                }
+                                const double eff_dg0 = (res.hdr_bracket.ev0_digital_gain > 0.0f)
+                                                           ? static_cast<double>(res.hdr_bracket.ev0_digital_gain)
+                                                           : 1.0;
+                                const double eff_dgd = (ddg > 0.0f) ? static_cast<double>(ddg) : 1.0;
+                                const double total_ratio =
+                                    (ev0_prod * eff_dg0) / (static_cast<double>(de) * static_cast<double>(dg) * eff_dgd);
+                                if (total_ratio > 0.0) {
+                                    res.hdr_bracket.actual_stops_total = std::log2(total_ratio);
+                                }
                             }
                             break;
                         }

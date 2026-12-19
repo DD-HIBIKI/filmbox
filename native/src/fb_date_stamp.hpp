@@ -1,8 +1,8 @@
 #pragma once
-// FilmBox Native — Authentic 1990s Analog Quartz Date Stamp ('YY MM DD).
-// Burns classic slightly slanted 7-segment LED orange-red numerals with warm film
-// emulsion halation bloom into the bottom-right corner of RGB888 still images.
-// Scales cleanly across 8MP (3280x2464), 1080P, 2MP, and VGA in <3 ms.
+// FilmBox Native — Authentic 1990s Analog Quartz Data Back Date Stamp ('YY MM DD).
+// Imprints crisp slightly slanted 7-segment orange-red / crimson numerals with ROI
+// brightness-and-warmth adaptation and a tiny crisp dark micro-shadow (ZERO bloom/glow halo).
+// Scales cleanly across 8MP (3280x2464), 1080P, 2MP, and VGA in <2 ms.
 
 #include "fb_geometry.hpp"
 
@@ -89,65 +89,40 @@ inline void raster_capsule(std::vector<float> &mask,
             float d = dist_segment(static_cast<float>(x) + 0.5f,
                                    static_cast<float>(y) + 0.5f,
                                    x0, y0, x1, y1);
-            // Soft anti-aliased LED core profile
-            float v = std::clamp(1.0f - (d - radius * 0.65f) / std::max(1.0f, radius * 0.55f), 0.0f, 1.0f);
+            // Crisp anti-aliased Data Back ink/imprint edge (~1.2px AA feather, no mushy blur)
+            float v = std::clamp(1.0f - (d - radius * 0.82f) / std::max(1.0f, radius * 0.28f), 0.0f, 1.0f);
             if (v > row[x]) row[x] = v;
-        }
-    }
-}
-
-// Fast separable box blur (3 passes approximates Gaussian film-emulsion halation glow)
-inline void box_blur_separable(std::vector<float> &buf,
-                               std::vector<float> &tmp,
-                               int w,
-                               int h,
-                               int radius) {
-    if (radius <= 0 || w <= 0 || h <= 0) return;
-    const float inv = 1.0f / static_cast<float>(2 * radius + 1);
-
-    // Horizontal pass
-    for (int y = 0; y < h; ++y) {
-        const float *src = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        float *dst = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-        float acc = 0.0f;
-        for (int k = -radius; k <= radius; ++k) {
-            acc += src[std::clamp(k, 0, w - 1)];
-        }
-        for (int x = 0; x < w; ++x) {
-            dst[x] = acc * inv;
-            int out_x = std::clamp(x - radius, 0, w - 1);
-            int in_x = std::clamp(x + radius + 1, 0, w - 1);
-            acc += src[in_x] - src[out_x];
-        }
-    }
-
-    // Vertical pass
-    for (int x = 0; x < w; ++x) {
-        float acc = 0.0f;
-        for (int k = -radius; k <= radius; ++k) {
-            acc += tmp[static_cast<size_t>(std::clamp(k, 0, h - 1)) * static_cast<size_t>(w) +
-                       static_cast<size_t>(x)];
-        }
-        for (int y = 0; y < h; ++y) {
-            buf[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = acc * inv;
-            int out_y = std::clamp(y - radius, 0, h - 1);
-            int in_y = std::clamp(y + radius + 1, 0, h - 1);
-            acc += tmp[static_cast<size_t>(in_y) * static_cast<size_t>(w) + static_cast<size_t>(x)] -
-                   tmp[static_cast<size_t>(out_y) * static_cast<size_t>(w) + static_cast<size_t>(x)];
         }
     }
 }
 
 }  // namespace quartz_detail
 
-// Burn a glowing orange-red analog Quartz Date Stamp into the bottom-right corner of `img`.
-// Returns true if stamped. Safe for any resolution >= 160x120.
-inline bool apply_quartz_date_stamp(RgbImage &img, std::string_view date_str = {}) {
+struct DateStampRect {
+    int x0 = 0;
+    int y0 = 0;
+    int x1 = 0;
+    int y1 = 0;
+    int mask_x0 = 0;
+    int mask_y0 = 0;
+    int mask_w = 0;
+    int mask_h = 0;
+    float bg_luma = 0.0f;
+    std::vector<uint8_t> core_mask;  // crisp 0..255 7-segment stroke mask for optional HDR LED glow
+    bool valid() const noexcept { return x1 > x0 && y1 > y0; }
+};
+
+// Imprint crisp ROI-adaptive Quartz Data Back numerals into the bottom-right corner of `img`
+// (no bloom/glow pass; optionally returns the stamped bounding box for HDR Gain Map suppression).
+inline bool apply_quartz_date_stamp(RgbImage &img,
+                                    std::string_view date_str = {},
+                                    DateStampRect *out_rect = nullptr) {
+    if (out_rect) *out_rect = {};
     if (img.empty() || img.w < 160u || img.h < 120u) return false;
     std::string text = date_str.empty() ? format_quartz_date_now() : std::string(date_str);
     if (text.empty()) return false;
 
-    // Scale harmoniously with image height (~3.1% of height -> ~76 px tall at 8MP, ~16 px at VGA)
+    // Scale harmoniously with image height (~3.15% of height -> ~78 px tall at 8MP, ~16 px at VGA)
     const float H = std::max(14.0f, std::round(static_cast<float>(img.h) * 0.0315f));
     const float W = H * 0.56f;
     const float stroke_r = std::max(1.1f, H * 0.068f);
@@ -165,8 +140,8 @@ inline bool apply_quartz_date_stamp(RgbImage &img, std::string_view date_str = {
     }
     if (total_w <= 1.0f) return false;
 
-    const int glow_r = std::max(2, static_cast<int>(std::lround(H * 0.14f)));
-    const int pad = glow_r * 3 + 4;
+    const int sh_off = std::max(1, static_cast<int>(std::lround(H * 0.025f)));  // crisp 1..2 px micro-shadow
+    const int pad = std::max(6, static_cast<int>(std::ceil(stroke_r)) + sh_off + 3);
     const int mw = static_cast<int>(std::ceil(total_w + slant)) + pad * 2;
     const int mh = static_cast<int>(std::ceil(H)) + pad * 2;
 
@@ -176,7 +151,7 @@ inline bool apply_quartz_date_stamp(RgbImage &img, std::string_view date_str = {
     const int dst_y0 = static_cast<int>(img.h) - margin_y - (mh - pad);
     if (dst_x0 + mw <= 0 || dst_y0 + mh <= 0) return false;
 
-    // 1. Rasterize crisp 7-segment LED core mask in local ROI
+    // 1. Rasterize crisp anti-aliased 7-segment core mask in local ROI (ZERO bloom blur!)
     std::vector<float> core(static_cast<size_t>(mw) * static_cast<size_t>(mh), 0.0f);
     float cx = static_cast<float>(pad);
     const float cy = static_cast<float>(pad);
@@ -220,65 +195,106 @@ inline bool apply_quartz_date_stamp(RgbImage &img, std::string_view date_str = {
         cx += adv_digit;
     }
 
-    // 2. Build warm emulsion halation halo (inner tight glow + outer wide red-orange bloom)
-    std::vector<float> halo = core;
-    std::vector<float> tmp(core.size(), 0.0f);
-    const int r1 = std::max(1, glow_r / 2);
-    quartz_detail::box_blur_separable(halo, tmp, mw, mh, r1);
-    quartz_detail::box_blur_separable(halo, tmp, mw, mh, glow_r);
-    quartz_detail::box_blur_separable(halo, tmp, mw, mh, glow_r);
-
-    // 3. Composite onto RGB888 still: warm crimson halation + luminous quartz orange-red core
-    //    Uses gentle contrast-aware saturation on bright areas so date stays legible on bright skies!
+    // 2. Measure ROI average brightness & warmth (R-B) for cohesive adaptive Data Back ink color
+    double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+    uint64_t roi_px = 0;
     for (int ly = 0; ly < mh; ++ly) {
-        int iy = dst_y0 + ly;
+        const int iy = dst_y0 + ly;
+        if (iy < 0 || iy >= static_cast<int>(img.h)) continue;
+        const uint8_t *row = img.pixels.data() + static_cast<size_t>(iy) * static_cast<size_t>(img.w) * 3u;
+        for (int lx = 0; lx < mw; ++lx) {
+            const int ix = dst_x0 + lx;
+            if (ix < 0 || ix >= static_cast<int>(img.w)) continue;
+            const uint8_t *px = row + static_cast<size_t>(ix) * 3u;
+            sum_r += px[0];
+            sum_g += px[1];
+            sum_b += px[2];
+            ++roi_px;
+        }
+    }
+    const float inv_roi = (roi_px > 0) ? static_cast<float>(1.0 / (static_cast<double>(roi_px) * 255.0)) : 0.0f;
+    const float mean_r = static_cast<float>(sum_r) * inv_roi;
+    const float mean_g = static_cast<float>(sum_g) * inv_roi;
+    const float mean_b = static_cast<float>(sum_b) * inv_roi;
+    const float mean_luma = 0.299f * mean_r + 0.587f * mean_g + 0.114f * mean_b;
+    const float mean_warm = mean_r - mean_b;
+
+    const float bright_t = std::clamp((mean_luma - 0.35f) / 0.42f, 0.0f, 1.0f);
+    const float warm_t = std::clamp((mean_warm - 0.12f) / 0.28f, 0.0f, 1.0f);
+    const float roi_adapt = std::clamp(std::max(bright_t, warm_t * 0.85f), 0.0f, 1.0f);
+
+    // Cohesive Data Back imprint color across all digits:
+    //   Dark/neutral bg (roi_adapt=0) -> crisp retro orange-red (248, 86, 20)
+    //   Light / warm-wood / white bg (roi_adapt=1) -> deep crimson-vermilion (196, 26, 14)
+    const float ink_r = 248.0f + (196.0f - 248.0f) * roi_adapt;
+    const float ink_g =  86.0f + ( 26.0f -  86.0f) * roi_adapt;
+    const float ink_b =  20.0f + ( 14.0f -  20.0f) * roi_adapt;
+    const float ink_opacity = 0.91f + 0.05f * roi_adapt;
+
+    // 3. Composite crisp Data Back imprint + tiny 1..2 px dark micro-shadow on bright backgrounds (ZERO bloom!)
+    auto core_at = [&](int x, int y) noexcept -> float {
+        if (x < 0 || x >= mw || y < 0 || y >= mh) return 0.0f;
+        return core[static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x)];
+    };
+
+    for (int ly = 0; ly < mh; ++ly) {
+        const int iy = dst_y0 + ly;
         if (iy < 0 || iy >= static_cast<int>(img.h)) continue;
         uint8_t *row = img.pixels.data() + static_cast<size_t>(iy) * static_cast<size_t>(img.w) * 3u;
-        const size_t loff = static_cast<size_t>(ly) * static_cast<size_t>(mw);
 
         for (int lx = 0; lx < mw; ++lx) {
-            int ix = dst_x0 + lx;
+            const int ix = dst_x0 + lx;
             if (ix < 0 || ix >= static_cast<int>(img.w)) continue;
-            const float c = core[loff + static_cast<size_t>(lx)];
-            const float h = halo[loff + static_cast<size_t>(lx)];
-            if (c <= 1e-4f && h <= 1e-4f) continue;
+            const float c = core_at(lx, ly);
+            const float dil = std::max({
+                c,
+                core_at(lx - 1, ly), core_at(lx + 1, ly),
+                core_at(lx, ly - 1), core_at(lx, ly + 1),
+                core_at(lx - sh_off, ly - sh_off)
+            });
+            const float edge_sh = std::max(0.0f, dil - c);
+            if (c <= 1e-4f && edge_sh <= 1e-4f) continue;
 
             uint8_t *px = row + static_cast<size_t>(ix) * 3u;
             float r = static_cast<float>(px[0]);
             float g = static_cast<float>(px[1]);
             float b = static_cast<float>(px[2]);
 
-            // Subtle warm emulsion darkening only when background is very bright (keeps orange glow crisp on snow/sky)
-            const float bg_luma = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
-            if (bg_luma > 0.55f) {
-                const float bright_t = (bg_luma - 0.55f) / 0.45f;
-                const float dim = 1.0f - 0.36f * bright_t * std::min(1.0f, h * 2.2f + c);
-                r *= dim;
-                g *= dim;
-                b *= dim;
+            if (edge_sh > 1e-4f) {
+                const float pix_luma = (0.299f * r + 0.587f * g + 0.114f * b) * (1.0f / 255.0f);
+                const float pix_adapt = std::clamp(std::max(roi_adapt, (pix_luma - 0.40f) / 0.45f), 0.0f, 1.0f);
+                const float sa = edge_sh * (0.12f + 0.34f * pix_adapt);
+                r = r * (1.0f - sa) + 18.0f * sa;
+                g = g * (1.0f - sa) + 10.0f * sa;
+                b = b * (1.0f - sa) +  8.0f * sa;
             }
 
-            // Outer deep crimson-orange halation (emulsion bleed)
-            const float ha = std::min(1.0f, h * 1.65f);
-            r = std::min(255.0f, r + ha * 175.0f);
-            g = std::min(255.0f, g + ha * 42.0f);
-            b = std::max(0.0f, b * (1.0f - 0.35f * ha) + ha * 6.0f);
-
-            // Inner glowing quartz orange-amber LED filament core
             if (c > 1e-4f) {
-                const float ca = std::min(1.0f, c * 1.10f);
-                const float hot = c * c;  // Warm amber-yellow center highlight
-                const float led_r = 255.0f;
-                const float led_g = 112.0f + 78.0f * hot;
-                const float led_b = 18.0f + 42.0f * hot;
-                r = r * (1.0f - ca) + led_r * ca;
-                g = g * (1.0f - ca) + led_g * ca;
-                b = b * (1.0f - ca) + led_b * ca;
+                const float ca = std::clamp(c * ink_opacity, 0.0f, 1.0f);
+                r = r * (1.0f - ca) + ink_r * ca;
+                g = g * (1.0f - ca) + ink_g * ca;
+                b = b * (1.0f - ca) + ink_b * ca;
             }
 
             px[0] = static_cast<uint8_t>(std::clamp(static_cast<int>(r + 0.5f), 0, 255));
             px[1] = static_cast<uint8_t>(std::clamp(static_cast<int>(g + 0.5f), 0, 255));
             px[2] = static_cast<uint8_t>(std::clamp(static_cast<int>(b + 0.5f), 0, 255));
+        }
+    }
+
+    if (out_rect) {
+        out_rect->x0 = std::max(0, dst_x0);
+        out_rect->y0 = std::max(0, dst_y0);
+        out_rect->x1 = std::min(static_cast<int>(img.w), dst_x0 + mw);
+        out_rect->y1 = std::min(static_cast<int>(img.h), dst_y0 + mh);
+        out_rect->mask_x0 = dst_x0;
+        out_rect->mask_y0 = dst_y0;
+        out_rect->mask_w = mw;
+        out_rect->mask_h = mh;
+        out_rect->bg_luma = mean_luma;
+        out_rect->core_mask.resize(core.size());
+        for (size_t i = 0; i < core.size(); ++i) {
+            out_rect->core_mask[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(core[i] * 255.0f + 0.5f), 0, 255));
         }
     }
     return true;

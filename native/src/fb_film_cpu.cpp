@@ -126,13 +126,17 @@ FilmRenderStats render_film_cpu(RgbImage &img,
     const bool use_glow = halation && !glow.empty();
     const bool use_grain = grain_strength > 0.0f;
 
-    // Precompute luma -> grain amplitude scale (matches GPU FS: clamp(1.35 - luma*1.5, 0.15, 1.0) * grain * 1.2)
+    // Precompute bell-shaped luma -> grain amplitude scale (matches GPU FS):
+    // organic silver-halide grain peaks in midtones/upper-shadows while rolling off cleanly in dead blacks & pure whites.
     std::array<int, 256> grain_scale_q8{};
     if (use_grain) {
         const double amp_grey = static_cast<double>(grain_strength) * 1.2;
         for (int l = 0; l < 256; ++l) {
-            double ln = static_cast<double>(l) / 255.0;
-            double wt = std::clamp(1.35 - ln * 1.5, 0.15, 1.0);
+            const double ln = static_cast<double>(l) / 255.0;
+            const double tt = std::clamp(ln / 0.18, 0.0, 1.0);
+            const double toe = 0.18 + 0.82 * (tt * tt * (3.0 - 2.0 * tt));
+            const double hi = std::clamp(1.35 - ln * 1.45, 0.10, 1.0);
+            const double wt = toe * hi;
             // Multiply by 256 / 127 so (noise_q7 * scale_q8 + 128) >> 8 gives exact grey delta
             grain_scale_q8[static_cast<size_t>(l)] =
                 static_cast<int>(std::lround(wt * amp_grey * 256.0 / 127.0));

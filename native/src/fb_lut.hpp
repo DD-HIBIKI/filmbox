@@ -13,13 +13,14 @@
 
 namespace fb {
 
-inline constexpr int kGlowThreshold = 210;
-inline constexpr float kGlowStrength = 0.6f;
+inline constexpr int kGlowThreshold = 224;
+inline constexpr float kGlowStrength = 0.34f;
 inline constexpr float kDefaultGrainStrength = 5.0f;
 
 struct CubeLut {
     int size = 0;                          // N (typically 13 or 33)
     bool is_monochrome = false;            // true for B&W stocks (neutral silver bloom, no warm halation)
+    uint8_t white_luma = 255;              // luminance of LUT white corner (N-1,N-1,N-1) for relative glow threshold
     std::string path;
     std::vector<uint8_t> table_rgbx;       // N^3 * 4 bytes (R fastest, then G, then B; padded [R,G,B,0])
     std::vector<uint8_t> atlas_rgb8;       // (N*N) * N * 3 bytes (row y=G, col x=B*N+R) for GLES2
@@ -85,10 +86,10 @@ void eval_lut_trilinear(const CubeLut &lut,
                         uint8_t &out_g,
                         uint8_t &out_b) noexcept;
 
-// Single-pass 1/4-scale highlight glow (fixes filmbox.py's 343 ms double-downscale bug).
-// Downsamples 4x4 -> applies WB shift + sky colour fix + 3D LUT -> highlight mask -> 3-pass separable box blur
-// -> neutral silver (monochrome) or warm orange-red (1.0, 0.72, 0.42) tint.
-// Strictly applies LUT BEFORE computing halation (AGENTS.md §4).
+// Single-pass 1/4-scale two-layer film glow:
+// Downsamples 4x4 -> applies WB shift + sky colour fix + 3D LUT -> relative-to-white_luma quadratic mask
+// -> Layer 1 tight brick-red halation (1.0, 0.28, 0.09) with core protection + Layer 2 soft 1/8-scale warm bloom (1.0, 0.90, 0.78).
+// Monochrome LUTs strictly get neutral silver glow (v, v, v); LUT is always applied BEFORE glow (AGENTS.md §4).
 RgbImage build_glow_single_pass(const RgbImage &src,
                                 const CubeLut &lut,
                                 int colour_fix_preset,

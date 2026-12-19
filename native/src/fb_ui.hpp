@@ -1526,15 +1526,16 @@ inline constexpr size_t kSetWbShiftB = 4;
 inline constexpr size_t kSetQuickReview = 5;
 inline constexpr size_t kSetReviewTime = 6;
 inline constexpr size_t kSetQuartzDate = 7;
-inline constexpr size_t kSetViewFraming = 8;
-inline constexpr size_t kSetSound = 9;
-inline constexpr size_t kSetSkyFix = 10;
-inline constexpr size_t kSetRender = 11;
-inline constexpr size_t kSetUiLayout = 12;
-inline constexpr size_t kSetLevelGuide = 13;
-inline constexpr size_t kSetNewRoll = 14;
-inline constexpr size_t kSetKeyShortcuts = 15;
-inline constexpr size_t kSettingsItemCount = 16;
+inline constexpr size_t kSetDateHdrGlow = 8;
+inline constexpr size_t kSetViewFraming = 9;
+inline constexpr size_t kSetSound = 10;
+inline constexpr size_t kSetSkyFix = 11;
+inline constexpr size_t kSetRender = 12;
+inline constexpr size_t kSetUiLayout = 13;
+inline constexpr size_t kSetLevelGuide = 14;
+inline constexpr size_t kSetNewRoll = 15;
+inline constexpr size_t kSetKeyShortcuts = 16;
+inline constexpr size_t kSettingsItemCount = 17;
 
 // Fujifilm X-Pro3 Camera Settings Menu (key S) using large crisp 5x7 pixel font throughout
 // for effortless arm's-length legibility on the 320x170 LCD.
@@ -1592,6 +1593,10 @@ inline void draw_settings_menu(Canvas &c, const Settings &s, size_t selected, bo
          s.quick_review ? palette::kLedAmber : palette::kDimText},
         {"QUARTZ DATE",   s.date_stamp ? "ON" : "OFF",
          s.date_stamp ? palette::kQuartzOrange : palette::kMuted},
+        {"DATE HDR GLOW", s.date_stamp_hdr_glow ? "ON (LED)" : "OFF",
+         (s.date_stamp && s.ultra_hdr)
+             ? (s.date_stamp_hdr_glow ? palette::kQuartzOrange : palette::kMuted)
+             : palette::kDimText},
         {"VIEW FRAMING",  (s.view_framing == "wide") ? "WIDE FILL" : "4:3 FULL",
          (s.view_framing == "wide") ? palette::kLedAmber : palette::kLedGreen},
         {"X100 SOUND",    s.sound ? "ON" : "MUTE",
