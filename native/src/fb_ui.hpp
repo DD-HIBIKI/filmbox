@@ -1348,7 +1348,7 @@ inline constexpr std::array<ShortcutEntry, 23> kShortcuts{{
     {"V",           "MULTI-AXIS LEVEL ON/OFF",    palette::kLedGreen},
     {"8",           "X100 SOUND / MIC ON-MUTE",   palette::kPaper},
     {"9 / G",       "PHOTO & VIDEO GALLERY",      palette::kLedGreen},
-    {"W",           "WIFI QR SHARE + LUT UPLOAD", palette::kLedGreen},
+    {"W",           "WIFI SHARE / L: LIVE VIEW", palette::kLedGreen},
     {"E / R",       "CPU-GPU ENGINE / ROTATE",    palette::kPaper},
     {"FN+F/X/Z/C",  "ARROW KEYS (OR ;/. ,/)",     palette::kSilverBody},
     {"HOLD ESC 3S", "SAFE EXIT APP (OR Q)",       palette::kFujiRedHi},

@@ -314,6 +314,7 @@ enum class Overlay {
     Gallery = 4,
     WifiShare = 5,
     SettingsMenu = 6,
+    LiveView,
 };
 
 }  // namespace
@@ -802,7 +803,7 @@ int main(int argc, char **argv) {
             } else if (overlay == Overlay::Gallery && gallery) {
                 gallery->draw(canvas);
             } else if (overlay == Overlay::WifiShare && wifi_server) {
-                wifi_server->draw_overlay(canvas);
+                wifi_server->draw_overlay(canvas, !wifi_return_to_gallery && ui.mode == fb::Mode::Photo);
             } else if (roll_rewind_active) {
                 const double elapsed = duration<double>(steady_clock::now() - roll_rewind_start).count();
                 const float prog = static_cast<float>(std::clamp(elapsed / 1.15, 0.0, 1.0));
@@ -824,9 +825,16 @@ int main(int argc, char **argv) {
                     fb::grade_preview_rgb(frame.pixels.data(), frame.w, frame.h, frame.bgr,
                                           plut, settings.colour_fix, graded_preview,
                                           settings.wb_shift_r, settings.wb_shift_b);
-                    fb::draw_live_ui(canvas, settings, ui, graded_preview.data(), frame.w, frame.h, false);
-                } else {
-                    fb::draw_live_ui(canvas, settings, ui, frame.pixels.data(), frame.w, frame.h, frame.bgr);
+                }
+                const auto *pixels = need_grade ? graded_preview.data() : frame.pixels.data();
+                const bool bgr = !need_grade && frame.bgr;
+                if (overlay == Overlay::LiveView && !ui.busy)
+                    wifi_server->publish(pixels, frame.w, frame.h, bgr);
+                fb::draw_live_ui(canvas, settings, ui, pixels, frame.w, frame.h, bgr);
+                if (overlay == Overlay::LiveView) {
+                    const auto badge = "LIVE " + wifi_server->host_port() + "  " + std::to_string(wifi_server->viewers());
+                    canvas.rect(3, 19, 4 * badge.size() + 6, 9, 0);
+                    canvas.text3(6, 21, badge, fb::palette::kMint);
                 }
             } else {
                 fb::draw_live_ui(canvas, settings, ui, nullptr, 0, 0, false);
@@ -892,8 +900,8 @@ int main(int argc, char **argv) {
         auto close_wifi_share = [&]() {
             bool reload_luts = false;
             if (wifi_server) {
-                reload_luts = wifi_server->consume_luts_changed();
                 wifi_server->stop();
+                reload_luts = wifi_server->consume_luts_changed();
                 wifi_server.reset();
             }
             if (reload_luts) {
@@ -914,9 +922,10 @@ int main(int argc, char **argv) {
                 t_last_overlay_draw = steady_clock::now() - seconds(1);
                 draw_current_frame();
             } else {
+                const bool paused = overlay == Overlay::WifiShare;
                 overlay = Overlay::None;
                 fb::reclaim_heap();
-                camera.resume_preview();
+                if (paused) camera.resume_preview();
                 reset_preview_clocks();
                 drain_stale_keys();
             }
@@ -1638,8 +1647,22 @@ int main(int argc, char **argv) {
                 }
             }
 
+            if (overlay == Overlay::LiveView) {
+                if (code == KEY_ESC || code == KEY_W || code == KEY_L || code == KEY_Q) {
+                    close_wifi_share();
+                    if (code == KEY_Q) g_quit = 1;
+                } else if (code == KEY_6 || code == KEY_ENTER || code == KEY_SPACE) {
+                    do_capture_photo();
+                }
+                return;
+            }
             if (overlay == Overlay::WifiShare) {
-                if (code == KEY_ESC || code == KEY_W || code == KEY_ENTER || code == KEY_BACKSPACE) {
+                if (code == KEY_L && !wifi_return_to_gallery && ui.mode == fb::Mode::Photo) {
+                    camera.resume_preview();
+                    reset_preview_clocks();
+                    overlay = Overlay::LiveView;
+                    wifi_server->enable_live();
+                } else if (code == KEY_ESC || code == KEY_W || code == KEY_ENTER || code == KEY_BACKSPACE) {
                     close_wifi_share();
                 } else if (code == KEY_Q) {
                     close_wifi_share();

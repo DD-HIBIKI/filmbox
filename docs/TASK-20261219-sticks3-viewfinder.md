@@ -2,7 +2,7 @@
 
 > **日期**：2026-12-19
 > **提出**：用户　｜　**整理**：Minis
-> **状态**：待认领（GPT / codex / 下一位工程师）
+> **状态**：已完成并上机验证（2026-12-20，见 `docs/HANDOFF-20261220-sticks3-viewfinder.md`）
 > **涉及仓库**：
 > - FilmBox（Cardputer Zero 原生端，改 `native/`）：`D:\VibeCoding\2026\2026-11\filmbox`
 > - Sidekick StickS3 固件端：`D:\VibeCoding\2026\2026-06\Sidekick\sticks3`（PlatformIO 工程；只在开发仓库里，运行副本不需要）

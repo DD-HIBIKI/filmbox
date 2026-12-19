@@ -6,6 +6,11 @@
 #include "fb_qr.hpp"
 
 #include <atomic>
+#include <array>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <vector>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -39,9 +44,30 @@ public:
     const QrCode &qr() const noexcept { return qr_; }
 
     // Draw crisp pixel-art QR + URL + instructions onto 320x170 RGB565 Canvas.
-    void draw_overlay(Canvas &c) const;
+    void draw_overlay(Canvas &c, bool offer_live = false) const;
+    void enable_live();
+    int viewers() const noexcept { return viewers_.load(); }
+    void publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr);
 
 private:
+    struct Frame {
+        uint32_t w, h;
+        bool bgr;
+        std::vector<uint8_t> bytes;
+    };
+    struct Client {
+        std::thread thread;
+        int fd = -1;
+    };
+    std::array<Client, 3> clients_;  // two streams and one snapshot
+    int request_fd_ = -1;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::shared_ptr<const Frame> latest_;
+    std::atomic<int> viewers_{0};
+    std::atomic<bool> live_{false};
+    void dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
+    void send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void serve_loop();
     void handle_client(int client_fd);
     bool token_valid(const std::string &candidate) const noexcept;

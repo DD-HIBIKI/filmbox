@@ -1,5 +1,7 @@
 #include "fb_wifi_share.hpp"
 #include "fb_gallery.hpp"
+#include "fb_jpeg.hpp"
+#include <charconv>
 #include "fb_log.hpp"
 #include "fb_lut.hpp"
 #include "fb_settings.hpp"
@@ -8,6 +10,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -45,6 +48,49 @@ std::string generate_token(size_t len = 12) {
     }
     for (size_t i = 0; i < len; ++i) out[i] = kAlpha[raw[i] & 63u];
     return out;
+}
+
+// Also embedded in URLs, cookies and JS literals.
+bool valid_token_text(std::string_view text) {
+    return !text.empty() && text.size() <= 64 &&
+           text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~") ==
+               std::string_view::npos;
+}
+
+std::string share_token() {
+    if (const char *env = std::getenv("FILMBOX_SHARE_TOKEN"); env && valid_token_text(env)) return env;
+    const auto file = default_config_path().parent_path() / "share_token";
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    auto key = generate_token(16);
+    int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        bool ok = ::write(fd, key.data(), key.size()) == static_cast<ssize_t>(key.size());
+        if (::close(fd) != 0) ok = false;
+        if (ok) return key;
+        ::unlink(file.c_str());
+    } else if (errno == EEXIST) {
+        fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st{};
+            char buf[67];
+            if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == ::geteuid() &&
+                st.st_nlink == 1 && ::fchmod(fd, 0600) == 0) {
+                ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n > 0 && n == st.st_size) {
+                    std::string token(buf, static_cast<size_t>(n));
+                    while (!token.empty() && (token.back() == '\n' || token.back() == '\r')) token.pop_back();
+                    if (valid_token_text(token)) {
+                        ::close(fd);
+                        return token;
+                    }
+                }
+            }
+            ::close(fd);
+        }
+    }
+    log_event("WIFI", "cannot persist or read share_token; using temporary key");
+    return key;
 }
 
 bool ct_equal(std::string_view a, std::string_view b) noexcept {
@@ -189,14 +235,29 @@ std::string content_type_for(const std::filesystem::path &p) {
     return "application/octet-stream";
 }
 
-bool send_all(int fd, const void *data, size_t len) noexcept {
+bool send_all(int fd, const void *data, size_t len, int flags = 0,
+              const std::atomic<bool> *alive = nullptr) noexcept {
     const auto *p = static_cast<const uint8_t *>(data);
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL | flags);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
+        // A live viewer slower than the encoder fills the socket send buffer;
+        // wait for it to drain instead of tearing the stream down every few
+        // seconds. Stop promptly if the server is shutting down.
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && alive) {
+            if (!alive->load()) return false;
+            pollfd out{fd, POLLOUT | POLLRDHUP, 0};
+            const int r = ::poll(&out, 1, 200);
+            if (r < 0 && errno != EINTR) return false;
+            if (r > 0 && (out.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL))) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -441,7 +502,7 @@ bool WifiShareServer::start(std::string *err_out) {
         bound_port_ = ntohs(actual.sin_port);
     }
 
-    if (token_.empty()) token_ = generate_token(12);
+    if (token_.empty()) token_ = share_token();
     std::string ip = detect_lan_ip();
     host_port_ = ip + ":" + std::to_string(bound_port_);
     url_ = "http://" + host_port_ + "/?key=" + token_;
@@ -456,7 +517,16 @@ bool WifiShareServer::start(std::string *err_out) {
 
 void WifiShareServer::stop() noexcept {
     if (!running_.exchange(false)) return;
+    {
+        std::lock_guard lock(mu_);
+        if (request_fd_ >= 0) ::shutdown(request_fd_, SHUT_RDWR);
+        for (auto &c : clients_) if (c.fd >= 0) ::shutdown(c.fd, SHUT_RDWR);
+    }
+    cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    for (auto &c : clients_) if (c.thread.joinable()) c.thread.join();
+    if (live_.exchange(false)) log_event("LIVE", "stopped");
+    latest_.reset();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
@@ -479,8 +549,178 @@ void WifiShareServer::serve_loop() {
         timeval tv{5, 0};
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        handle_client(cfd);
+        {
+            std::lock_guard lock(mu_);
+            if (!running_) { ::close(cfd); break; }
+            request_fd_ = cfd;
+        }
+        try { handle_client(cfd); }
+        catch (const std::exception &) { log_event("WIFI", "request failed"); }
+        std::lock_guard lock(mu_);
+        request_fd_ = -1;
         ::close(cfd);
+    }
+}
+
+void WifiShareServer::enable_live() {
+    live_ = true;
+    log_event("LIVE", "started " + host_port_);
+}
+
+void WifiShareServer::publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr) {
+    if (!viewers_ || !pixels || !w || !h) return;
+    // Immutable snapshot: JPEG compression and slow sockets never hold the UI lock.
+    auto frame = std::make_shared<Frame>();
+    frame->w = w;
+    frame->h = h;
+    frame->bgr = bgr;
+    frame->bytes.assign(pixels, pixels + static_cast<size_t>(w) * h * 3);
+    {
+        std::lock_guard lock(mu_);
+        if (!viewers_) return;
+        latest_ = std::move(frame);
+    }
+    cv_.notify_all();
+}
+
+void WifiShareServer::dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie) {
+    std::unique_lock lock(mu_);
+    if (running_ && live_) {
+        for (size_t i = stream ? 0 : 2; i < (stream ? 2u : 3u); ++i) {
+            auto &c = clients_[i];
+            if (c.fd >= 0) continue;
+            if (c.thread.joinable()) c.thread.join(); // fd cleared as worker's last locked action
+            c.fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (c.fd < 0) break;
+            ++viewers_;
+            try {
+                c.thread = std::thread([this, &c, stream, fps, quality, rotate, cookie] {
+                    try {
+                        log_event("LIVE", "connected viewers=" + std::to_string(viewers()));
+                        send_live(c.fd, stream, fps, quality, rotate, cookie);
+                    } catch (const std::exception &) {
+                        log_event("LIVE", "stream failed");
+                    }
+                    std::lock_guard guard(mu_);
+                    ::close(c.fd);
+                    c.fd = -1;
+                    if (--viewers_ == 0) latest_.reset();
+                    log_event("LIVE", "disconnected viewers=" + std::to_string(viewers()));
+                });
+                return;
+            } catch (...) {
+                --viewers_;
+                ::close(c.fd);
+                c.fd = -1;
+                break;
+            }
+        }
+    }
+    lock.unlock();
+    send_simple_response(fd, "503 Service Unavailable", "text/plain", "LIVE unavailable or busy\n");
+}
+
+// Fit the entire sensor view onto a portrait StickS3. Bilinear sampling before
+// JPEG compression reduces high-frequency noise and the required TCP window.
+static void fit_portrait(std::vector<uint8_t> &dst, const uint8_t *src, int w, int h, int rot) {
+    const double scale = std::min(135.0 / h, 240.0 / w);
+    const int dw = std::lround(h * scale), dh = std::lround(w * scale);
+    dst.assign(135 * 240 * 3, 0);
+    for (int y = 0; y < dh; ++y) {
+        const int sx = ((rot == 90 ? y : dh - 1 - y) * 2 + 1) * w * 128 / dh - 128;
+        const int ax = sx & 255;
+        for (int x = 0; x < dw; ++x) {
+            const int sy = ((rot == 90 ? dw - 1 - x : x) * 2 + 1) * h * 128 / dw - 128;
+            const int ay = sy & 255;
+            const auto *p = src + ((sy >> 8) * w + (sx >> 8)) * 3;
+            auto *out = dst.data() + ((y + (240 - dh) / 2) * 135 + x + (135 - dw) / 2) * 3;
+            for (int i = 0; i < 3; ++i) {
+                const int top = p[i] * (256 - ax) + p[i + 3] * ax;
+                const int bot = p[w * 3 + i] * (256 - ax) + p[w * 3 + i + 3] * ax;
+                out[i] = static_cast<uint8_t>((top * (256 - ay) + bot * ay + 32768) >> 16);
+            }
+        }
+    }
+}
+
+void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie) {
+    using namespace std::chrono;
+    const auto interval = microseconds(1000000 / fps);
+    auto next = steady_clock::now();
+    auto report = next;
+    double enc_ms = 0;
+    int sent = 0, encoded = 0;
+    bool started = false;
+    std::shared_ptr<const Frame> previous;
+    std::vector<uint8_t> jpeg, portrait;
+    int on = 1, buf = 8192;
+    timeval timeout{1, 0};
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    while (running_) {
+        std::unique_lock lock(mu_);
+        if (!previous) {
+            if (!cv_.wait_for(lock, seconds(5), [&] { return !running_ || latest_; })) {
+                lock.unlock();
+                log_event("LIVE", "no frame within 5s");
+                send_simple_response(fd, "503 Service Unavailable", "text/plain", "No preview\n");
+                return;
+            }
+            if (!started) {
+                started = true;
+                log_event("LIVE", "started streaming");
+            }
+            next = steady_clock::now();
+        } else {
+            cv_.wait_until(lock, next, [&] { return !running_.load(); });
+        }
+        if (!running_) return;
+        auto frame = latest_;
+        lock.unlock();
+        pollfd peer{fd, POLLRDHUP, 0};
+        if (::poll(&peer, 1, 0) > 0 && peer.revents) return;
+        if (!previous && stream) {
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                              "Cache-Control: no-store\r\nConnection: close\r\n" + cookie + "\r\n";
+            if (!send_all(fd, hdr.data(), hdr.size(), 0, &running_)) {
+                log_event("LIVE", "send header failed");
+                return;
+            }
+        }
+        // Capture can stop the camera for several seconds. Keep sending the cached JPEG.
+        if (previous != frame) {
+            auto start = steady_clock::now();
+            const bool fit = rotate && (frame->w == 226 || frame->w == 320) && frame->h == 170;
+            if (fit) fit_portrait(portrait, frame->bytes.data(), frame->w, frame->h, rotate);
+            jpeg = encode_jpeg_memory(fit ? portrait.data() : frame->bytes.data(),
+                                      fit ? 135 : frame->w, fit ? 240 : frame->h, 0,
+                                      frame->bgr ? PixelOrder::BGR : PixelOrder::RGB, quality);
+            enc_ms += duration<double, std::milli>(steady_clock::now() - start).count();
+            ++encoded;
+            previous = frame;
+        }
+        const std::string prefix = stream ? "--frame\r\n" :
+            "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\n" + cookie;
+        auto part = prefix + "Content-Type: image/jpeg\r\nContent-Length: " +
+                    std::to_string(jpeg.size()) + "\r\n\r\n";
+        if (!send_all(fd, part.data(), part.size(), MSG_MORE, &running_) ||
+            !send_all(fd, jpeg.data(), jpeg.size(), stream ? MSG_MORE : 0, &running_) ||
+            !stream || !send_all(fd, "\r\n", 2, 0, &running_)) {
+            log_event("LIVE", "send failed");
+            return;
+        }
+        ++sent;
+        const auto now = steady_clock::now();
+        next += interval;
+        if (next < now) next = now + interval;
+        if (now - report >= seconds(5)) {
+            log_event("LIVE", "fps=" + std::to_string(sent / duration<double>(now - report).count()) +
+                      " enc_ms=" + std::to_string(enc_ms / std::max(1, encoded)));
+            report = now;
+            sent = encoded = 0;
+            enc_ms = 0;
+        }
     }
 }
 
@@ -536,6 +776,25 @@ void WifiShareServer::handle_client(int client_fd) {
     std::string set_cookie;
     if (token_valid(q_key)) {
         set_cookie = "Set-Cookie: fb_key=" + token_ + "; Path=/; HttpOnly; SameSite=Strict\r\n";
+    }
+
+    if (path_part == "/live.jpg" || path_part == "/live.mjpg") {
+        if (method != "GET") {
+            send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "GET required\n");
+            return;
+        }
+        auto number = [&](const char *name, int fallback, int low, int high) {
+            auto s = extract_query_param(query_part, name);
+            int v = 0;
+            auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+            return ec == std::errc{} && ptr == s.data() + s.size() ? std::clamp(v, low, high) : fallback;
+        };
+        int angle = number("rot", 90, 0, 270);
+        if (extract_query_param(query_part, "fit") != "135x240" || (angle != 90 && angle != 270))
+            angle = 0;
+        dispatch_live(client_fd, path_part == "/live.mjpg", number("fps", 15, 1, 25),
+                      number("q", 72, 30, 90), angle, set_cookie);
+        return;
     }
 
     // POST /upload-lut?name=xxx.cube — validate & atomically save custom 3D LUT to ~/.config/filmbox/luts/
@@ -978,7 +1237,7 @@ void WifiShareServer::handle_client(int client_fd) {
     send_simple_response(client_fd, "404 Not Found", "text/plain", "Not Found\n");
 }
 
-void WifiShareServer::draw_overlay(Canvas &c) const {
+void WifiShareServer::draw_overlay(Canvas &c, bool offer_live) const {
     c.leatherette(0, 0, c.w, c.h);
     c.brushed_silver(0, 0, c.w, 16);
     c.rect(5, 5, 5, 5, palette::kFujiRed);
@@ -1026,7 +1285,7 @@ void WifiShareServer::draw_overlay(Canvas &c) const {
     c.text(tx, 64, "SAME WI-FI LAN", palette::kMuted);
     c.text(tx, 80, "DOWNLOAD MEDIA", palette::kMuted);
     c.text(tx, 96, "UPLOAD .CUBE LUT", palette::kMint);
-    c.text(tx, 122, "TOKEN PROTECTED", palette::kAmber);
+    c.text(tx, 122, offer_live ? "L: LIVE VIEW" : "TOKEN PROTECTED", palette::kAmber);
     c.text(tx, 140, "QR V" + std::to_string(qr_.version) + " " + std::to_string(qr_.size) + "X" + std::to_string(qr_.size), palette::kMuted);
 }
 
