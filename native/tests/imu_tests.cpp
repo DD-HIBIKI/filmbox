@@ -33,6 +33,11 @@ static void test_axis_map_parse() {
     auto v1 = m1->apply({1.0f, 2.0f, 3.0f});
     assert(std::abs(v1.x - (-2.0f)) < 1e-5f && std::abs(v1.y - 1.0f) < 1e-5f && std::abs(v1.z - (-3.0f)) < 1e-5f);
 
+    // Default Cardputer Zero axis map must match "+y,-x,+z" (official Compass mapBmi270ToScreen)
+    auto m_cpz = fb::ImuAxisMap::default_cardputer_zero();
+    auto v_cpz = m_cpz.apply({-fb::kImuGravity, 0.0f, 0.0f});
+    assert(std::abs(v_cpz.x) < 1e-5f && std::abs(v_cpz.y - fb::kImuGravity) < 1e-5f && std::abs(v_cpz.z) < 1e-5f);
+
     // Invalid specs rejected cleanly
     assert(!fb::ImuAxisMap::parse("").has_value());
     assert(!fb::ImuAxisMap::parse("x,x,z").has_value());
@@ -44,25 +49,30 @@ static void test_fusion_horizon_and_rotation() {
     fb::ImuFusion f;
     f.set_rotation(180);  // Normal upright Cardputer Zero camera orientation
 
-    // 1. Level upright: +Y points up -> (0, +g, 0)
+    // Helper: convert body (+Right, +Up, +OutOfScreen) -> raw Cardputer Zero BMI270 (+y,-x,+z inverse: raw = (-by, +bx, +bz))
+    auto body_to_raw = [](float bx, float by, float bz) -> fb::Vec3f {
+        return {-by, bx, bz};
+    };
+
+    // 1. Level upright on Cardputer Zero: sensor +X points down -> raw accel = (-g, 0, 0)
     fb::Vec3f g_zero{0.0f, 0.0f, 0.0f};
-    auto p = f.update({0.0f, fb::kImuGravity, 0.0f}, &g_zero, 0.02f);
+    auto p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), &g_zero, 0.02f);
     assert(p.valid && p.using_gyro);
     assert(!p.overhead);
     assert(p.locked);
     assert(std::abs(p.roll_deg) < 0.05f);
     assert(std::abs(p.pitch_deg) < 0.05f);
 
-    // 2. Tilted roll=+7 deg (right side dipped -> ax < 0), pitch=+5 deg (lens tilted up -> az < 0)
+    // 2. Tilted roll=+7 deg (right side dipped -> body bx < 0 -> raw.y < 0),
+    //    pitch=+5 deg (lens tilted up -> body bz < 0 -> raw.z < 0)
     f.reset();
     const float r_rad = 7.0f * fb::kImuDegToRad;
     const float p_rad = 5.0f * fb::kImuDegToRad;
     const float xy = fb::kImuGravity * std::cos(p_rad);
-    fb::Vec3f acc_tilt{
+    fb::Vec3f acc_tilt = body_to_raw(
         -xy * std::sin(r_rad),
         xy * std::cos(r_rad),
-        -fb::kImuGravity * std::sin(p_rad),
-    };
+        -fb::kImuGravity * std::sin(p_rad));
     p = f.update(acc_tilt, &g_zero, 0.02f);
     assert(p.valid && !p.overhead && !p.locked);
     assert(std::abs(p.roll_deg - 7.0f) < 0.1f);
@@ -76,10 +86,10 @@ static void test_fusion_horizon_and_rotation() {
     assert(std::abs(p.pitch_deg) < 0.1f);
     f.set_offsets(0.0f, 0.0f);
 
-    // 4. R-key rotation=0 (upside-down camera: -Y points up -> (0, -g, 0) should read 0 deg level!)
+    // 4. R-key rotation=0 (upside-down camera: raw accel = (+g, 0, 0) should read 0 deg level!)
     f.reset();
     f.set_rotation(0);
-    p = f.update({0.0f, -fb::kImuGravity, 0.0f}, &g_zero, 0.02f);
+    p = f.update(body_to_raw(0.0f, -fb::kImuGravity, 0.0f), &g_zero, 0.02f);
     assert(p.valid && !p.overhead && p.locked);
     assert(std::abs(p.roll_deg) < 0.1f);
     assert(std::abs(p.pitch_deg) < 0.1f);
@@ -89,30 +99,44 @@ static void test_fusion_gyro_and_overhead_hysteresis() {
     fb::ImuFusion f;
     f.set_rotation(180);
 
-    // Start level
+    auto body_to_raw = [](float bx, float by, float bz) -> fb::Vec3f {
+        return {-by, bx, bz};
+    };
+
+    // Start level upright: raw accel = (-g, 0, 0)
     fb::Vec3f g0{0.0f, 0.0f, 0.0f};
-    auto p = f.update({0.0f, fb::kImuGravity, 0.0f}, &g0, 0.02f);
+    auto p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), &g0, 0.02f);
     assert(p.locked);
 
-    // Inject pure clockwise roll angular velocity around optical axis (-Z) -> roll increases immediately
-    fb::Vec3f g_roll{0.0f, 0.0f, -1.0f};  // -1 rad/s => +57.3 deg/s => ~+1.15 deg per 20 ms
+    // Inject clockwise roll angular velocity around optical axis (-Z) -> roll increases immediately
+    fb::Vec3f g_roll = body_to_raw(0.0f, 0.0f, -1.0f);  // raw (0, 0, -1) => +57.3 deg/s roll
     for (int i = 0; i < 6; ++i) {
-        p = f.update({0.0f, fb::kImuGravity, 0.0f}, &g_roll, 0.02f);
+        p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), &g_roll, 0.02f);
     }
     assert(p.roll_deg > 4.0f);
     assert(!p.locked);
 
+    // Inject lens-up pitch angular velocity around body +Right (raw +Y = +1 rad/s) -> pitch increases immediately
+    f.reset();
+    p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), &g0, 0.02f);
+    fb::Vec3f g_pitch = body_to_raw(1.0f, 0.0f, 0.0f);  // raw (0, +1, 0) => +57.3 deg/s pitch up
+    for (int i = 0; i < 6; ++i) {
+        p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), &g_pitch, 0.02f);
+    }
+    assert(p.pitch_deg > 4.0f);
+    assert(!p.locked);
+
     // Test 3-axis accelerometer-only fallback (nullptr gyro)
     f.reset();
-    p = f.update({0.0f, fb::kImuGravity, 0.0f}, nullptr, 0.02f);
+    p = f.update(body_to_raw(0.0f, fb::kImuGravity, 0.0f), nullptr, 0.02f);
     assert(p.valid && !p.using_gyro && p.locked);
 
     // Overhead mode hysteresis: enter > 70 deg, hold between 65..70 deg, exit < 65 deg
-    auto make_pitch_acc = [](float pitch_deg, float roll_deg = 0.0f) -> fb::Vec3f {
+    auto make_pitch_acc = [&](float pitch_deg, float roll_deg = 0.0f) -> fb::Vec3f {
         const float pr = pitch_deg * fb::kImuDegToRad;
         const float rr = roll_deg * fb::kImuDegToRad;
         const float xy = fb::kImuGravity * std::cos(pr);
-        return {-xy * std::sin(rr), xy * std::cos(rr), -fb::kImuGravity * std::sin(pr)};
+        return body_to_raw(-xy * std::sin(rr), xy * std::cos(rr), -fb::kImuGravity * std::sin(pr));
     };
 
     f.reset();
@@ -137,7 +161,7 @@ static void test_fusion_gyro_and_overhead_hysteresis() {
     }
     assert(!p.overhead);
 
-    // Straight-down flatlay: screen facing up -> az = +g, ax = ay = 0 => overhead locked green!
+    // Straight-down flatlay: screen facing up -> raw = (0, 0, +g) => overhead locked green!
     f.reset();
     p = f.update({0.0f, 0.0f, fb::kImuGravity}, nullptr, 0.02f);
     assert(p.overhead && p.locked);
@@ -161,28 +185,36 @@ static void test_iio_probe_and_monitor_lifecycle() {
     }
 
     // 2. Synthetic sysfs with bmm150 on device0 and bmi270 on device1 -> selects device1!
+#if defined(_WIN32)
+    // NTFS forbids ':' in directory names; fb_imu.hpp accepts iio_device* for Windows host tests.
+    const std::string dev0_name = "iio_device0";
+    const std::string dev1_name = "iio_device1";
+#else
+    const std::string dev0_name = "iio:device0";
+    const std::string dev1_name = "iio:device1";
+#endif
     fs::path sysfs = tmp_root / "iio";
     fs::path devs = tmp_root / "dev";
-    write_text(sysfs / "iio:device0" / "name", "bmm150\n");
+    write_text(sysfs / dev0_name / "name", "bmm150\n");
 
-    fs::path bmi = sysfs / "iio:device1";
+    fs::path bmi = sysfs / dev1_name;
     write_text(bmi / "name", "bmi270\n");
     write_text(bmi / "in_accel_scale", "0.00059855\n");  // ~9.80665 / 16384
-    write_text(bmi / "in_accel_x_raw", "0\n");
-    write_text(bmi / "in_accel_y_raw", "16384\n");
+    write_text(bmi / "in_accel_x_raw", "-16384\n");      // Cardputer Zero upright: sensor +X points down
+    write_text(bmi / "in_accel_y_raw", "0\n");
     write_text(bmi / "in_accel_z_raw", "0\n");
     write_text(bmi / "in_anglvel_scale", "0.001065\n");
     write_text(bmi / "in_anglvel_x_raw", "0\n");
     write_text(bmi / "in_anglvel_y_raw", "0\n");
     write_text(bmi / "in_anglvel_z_raw", "0\n");
-    write_text(devs / "iio:device1", "");
+    write_text(devs / dev1_name, "");
 
     auto info = fb::probe_bmi270_iio(sysfs, devs);
     assert(info.available);
     assert(info.has_gyro);
     assert(info.name == "bmi270");
-    assert(info.sysfs_dir.filename() == "iio:device1");
-    assert(info.dev_node.filename() == "iio:device1");
+    assert(info.sysfs_dir.filename() == dev1_name);
+    assert(info.dev_node.filename() == dev1_name);
 
     // 3. Background thread starts, wakes on set_active(true), updates pose, sleeps, and joins cleanly
     fb::ImuMonitor mon;

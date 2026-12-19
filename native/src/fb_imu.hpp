@@ -76,9 +76,12 @@ struct ImuAxisMap {
     }
 
     static ImuAxisMap default_cardputer_zero() noexcept {
-        // M5Stack standard Cardputer layout:
-        //   +X right along keyboard, +Y up toward screen top, +Z out of screen toward user.
-        return {{0, 1, 2}, {1.0f, 1.0f, 1.0f}};
+        // Cardputer Zero BMI270 PCB mounting (verified against M5CardputerZero-Compass
+        // compass::mapBmi270ToScreen and real hardware readings):
+        //   sensor +X = screen Down (-Up), sensor +Y = screen Right, sensor +Z = Out of Screen.
+        // Right-handed rotation (det = +1) to camera-body (+Right, +Up, +OutOfScreen):
+        //   body = (+raw.y, -raw.x, +raw.z), equivalent to FILMBOX_IMU_AXES="+y,-x,+z".
+        return {{1, 0, 2}, {1.0f, -1.0f, 1.0f}};
     }
 
     static std::optional<ImuAxisMap> parse(std::string_view spec) noexcept {
@@ -425,7 +428,12 @@ inline ImuDeviceInfo probe_bmi270_iio(const std::filesystem::path &sysfs_root = 
     if (!forced && fs::is_directory(sysfs_root, ec)) {
         for (const auto &entry : fs::directory_iterator(sysfs_root, ec)) {
             std::string fname = entry.path().filename().string();
+#if defined(_WIN32)
+            // Windows NTFS forbids ':' in directory names; allow iio_device* in Windows host tests.
+            if (!fname.starts_with("iio:device") && !fname.starts_with("iio_device")) continue;
+#else
             if (!fname.starts_with("iio:device")) continue;
+#endif
             candidates.push_back(entry.path());
         }
         std::sort(candidates.begin(), candidates.end());
