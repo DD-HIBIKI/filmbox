@@ -868,15 +868,22 @@ static void fit_portrait(std::vector<uint8_t> &dst, const uint8_t *src, int w, i
     const double scale = std::min(135.0 / h, 240.0 / w);
     const int dw = std::lround(h * scale), dh = std::lround(w * scale);
     dst.assign(135 * 240 * 3, 0);
+    // A portrait column always samples the same two source rows.
+    struct RowSample { int offset, weight; };
+    std::array<RowSample, 135> rows;
+    for (int x = 0; x < dw; ++x) {
+        const int sy = ((rot == 90 ? dw - 1 - x : x) * 2 + 1) * h * 128 / dw - 128;
+        int iy = std::max(0, sy) >> 8, ay = std::max(0, sy) & 255;
+        if (iy >= h - 1) { iy = h - 2; ay = 255; }
+        rows[x] = {iy * w * 3, ay};
+    }
     for (int y = 0; y < dh; ++y) {
         const int sx = ((rot == 90 ? y : dh - 1 - y) * 2 + 1) * w * 128 / dh - 128;
         int ix = std::max(0, sx) >> 8, ax = std::max(0, sx) & 255;
         if (ix >= w - 1) { ix = w - 2; ax = 255; }
         for (int x = 0; x < dw; ++x) {
-            const int sy = ((rot == 90 ? dw - 1 - x : x) * 2 + 1) * h * 128 / dw - 128;
-            int iy = std::max(0, sy) >> 8, ay = std::max(0, sy) & 255;
-            if (iy >= h - 1) { iy = h - 2; ay = 255; }
-            const auto *p = src + (iy * w + ix) * 3;
+            const auto [offset, ay] = rows[x];
+            const auto *p = src + offset + ix * 3;
             auto *out = dst.data() + ((y + (240 - dh) / 2) * 135 + x + (135 - dw) / 2) * 3;
             for (int i = 0; i < 3; ++i) {
                 const int top = p[i] * (256 - ax) + p[i + 3] * ax;
@@ -894,7 +901,8 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
     auto report = next;
     double enc_ms = 0;
     int sent = 0, encoded = 0;
-    bool started = false;
+    steady_clock::time_point last_send{};
+    milliseconds max_gap{};
     uint32_t last_src_w = 0, last_src_h = 0;
     std::shared_ptr<const Frame> previous;
     std::vector<uint8_t> jpeg, portrait;
@@ -910,20 +918,25 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
                 send_simple_response(fd, "503 Service Unavailable", "text/plain", "No preview\n");
                 return;
             }
-            if (!started) {
-                started = true;
-                log_event("LIVE", "started streaming");
-            }
-            next = steady_clock::now();
+            report = next = steady_clock::now();
         } else {
             cv_.wait_until(lock, next, [&] { return !running_.load(); });
+            // Allow a slightly late preview to replace a duplicate. Never
+            // delay the cached heartbeat while the camera is saving.
+            if (running_ && latest_ == previous && !shutter_.busy()) {
+                cv_.wait_until(lock, next + milliseconds(12), [&] {
+                    return !running_ || latest_ != previous || shutter_.busy();
+                });
+            }
         }
         if (!running_) return;
         auto frame = latest_;
+        const auto sampled = steady_clock::now();
         lock.unlock();
         pollfd peer{fd, POLLRDHUP, 0};
         if (::poll(&peer, 1, 0) > 0 && peer.revents) return;
         if (!previous && stream) {
+            log_event("LIVE", "started streaming");
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n"
                               "Cache-Control: no-store\r\nConnection: close\r\n" + cookie + "\r\n";
             if (!send_all(fd, hdr.data(), hdr.size(), 0, &running_)) {
@@ -962,13 +975,18 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
         }
         ++sent;
         const auto now = steady_clock::now();
-        next += interval;
-        if (next < now) next = now + interval;
+        next = next_live_sample(next, sampled, now, interval);
+        if (last_send != steady_clock::time_point{})
+            max_gap = std::max(max_gap, duration_cast<milliseconds>(now - last_send));
+        last_send = now;
         if (now - report >= seconds(5)) {
             log_event("LIVE", "fps=" + std::to_string(sent / duration<double>(now - report).count()) +
-                      " enc_ms=" + std::to_string(enc_ms / std::max(1, encoded)));
+                      " enc_ms=" + std::to_string(enc_ms / std::max(1, encoded)) +
+                      " max_gap_ms=" + std::to_string(max_gap.count()) +
+                      " repeats=" + std::to_string(sent - encoded));
             report = now;
             sent = encoded = 0;
+            max_gap = milliseconds::zero();
             enc_ms = 0;
         }
     }

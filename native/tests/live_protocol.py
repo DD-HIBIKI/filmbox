@@ -83,19 +83,25 @@ def check(binary, previous=None):
                 for _ in range(10):
                     assert stream.readline() == b"--frame\r\n"
                     headers = http.client.parse_headers(stream)
-                    assert stream.read(int(headers["Content-Length"]))[:2] == b"\xff\xd8"
+                    data = stream.read(int(headers["Content-Length"]))
+                    assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
                     assert stream.readline() == b"\r\n"
                     if headers["X-FilmBox-State"] == expected:
-                        return
+                        return data
                 raise AssertionError(expected)
 
             with request("/live.mjpg?fit=135x240&rot=90&fps=15", token) as stream:
-                state("ready")
+                preview = state("ready")
+                # Simulate the preview stopping during capture. State updates and
+                # keepalives must still reach the S3 on the existing connection.
+                command("pause")
                 command("local")
                 request("/shoot", token, 409)
-                state("saving")
+                for _ in range(3):
+                    assert state("saving") == preview
                 command("finish")
-                state("ready")
+                assert state("ready") == preview
+                command("resume")
                 request("/shoot", token)
                 request("/shoot", token, 409)
                 command("local", 0)

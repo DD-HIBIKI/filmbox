@@ -103,6 +103,11 @@ target_link_libraries(imu_tests PRIVATE fb_core Threads::Threads)
 target_compile_options(imu_tests PRIVATE ${FB_TEST_FLAGS})
 add_test(NAME imu_tests COMMAND imu_tests)
 
+add_executable(live_tests tests/live_tests.cpp)
+target_link_libraries(live_tests PRIVATE fb_core)
+target_compile_options(live_tests PRIVATE ${FB_TEST_FLAGS})
+add_test(NAME live_tests COMMAND live_tests)
+
 if(WIN32)
   set(FB_TEST_TMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
   file(MAKE_DIRECTORY "${FB_TEST_TMP_DIR}")

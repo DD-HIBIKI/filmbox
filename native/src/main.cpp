@@ -2406,7 +2406,10 @@ int main(int argc, char **argv) {
                     break;
                 }
                 const auto idle_t = steady_clock::now();
-                if (display && overlay != Overlay::None && idle_t - t_last_overlay_draw >= milliseconds(50)) {
+                // LIVE already draws on preview frames. An idle redraw would grade,
+                // copy and publish the same pixels again as a new camera frame.
+                if (display && overlay != Overlay::None && overlay != Overlay::LiveView &&
+                    idle_t - t_last_overlay_draw >= milliseconds(50)) {
                     t_last_overlay_draw = idle_t;
                     draw_current_frame();
                 }
