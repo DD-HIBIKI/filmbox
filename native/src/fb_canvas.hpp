@@ -151,6 +151,104 @@ struct Canvas {
         if (x < w && y < h) pixels[static_cast<size_t>(y) * w + x] = c;
     }
 
+    inline void put_clipped(int x,
+                            int y,
+                            uint16_t c,
+                            int clip_x0,
+                            int clip_y0,
+                            int clip_x1,
+                            int clip_y1) noexcept {
+        if (x >= clip_x0 && x < clip_x1 && y >= clip_y0 && y < clip_y1 &&
+            x >= 0 && y >= 0 &&
+            static_cast<uint32_t>(x) < w && static_cast<uint32_t>(y) < h) {
+            pixels[static_cast<size_t>(y) * w + static_cast<size_t>(x)] = c;
+        }
+    }
+
+    // Integer Bresenham line clipped strictly inside [clip_x0, clip_x1) x [clip_y0, clip_y1).
+    void line_clipped(int x0,
+                      int y0,
+                      int x1,
+                      int y1,
+                      uint16_t c,
+                      int clip_x0,
+                      int clip_y0,
+                      int clip_x1,
+                      int clip_y1) noexcept {
+        const int cx0 = std::max(0, clip_x0);
+        const int cy0 = std::max(0, clip_y0);
+        const int cx1 = std::min(static_cast<int>(w), clip_x1);
+        const int cy1 = std::min(static_cast<int>(h), clip_y1);
+        if (cx0 >= cx1 || cy0 >= cy1) return;
+
+        int dx = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+        int dy = (y1 >= y0) ? (y1 - y0) : (y0 - y1);
+        int sx = (x0 < x1) ? 1 : -1;
+        int sy = (y0 < y1) ? 1 : -1;
+        int err = dx - dy;
+
+        for (int guard = 0; guard <= dx + dy + 2; ++guard) {
+            if (x0 >= cx0 && x0 < cx1 && y0 >= cy0 && y0 < cy1) {
+                pixels[static_cast<size_t>(y0) * w + static_cast<size_t>(x0)] = c;
+            }
+            if (x0 == x1 && y0 == y1) break;
+            const int e2 = err * 2;
+            if (e2 > -dy) {
+                err -= dy;
+                x0 += sx;
+            }
+            if (e2 < dx) {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    void line(int x0, int y0, int x1, int y1, uint16_t c) noexcept {
+        line_clipped(x0, y0, x1, y1, c, 0, 0, static_cast<int>(w), static_cast<int>(h));
+    }
+
+    // Crisp 1-px integer Midpoint Circle clipped inside [clip_x0, clip_x1) x [clip_y0, clip_y1).
+    void circle_clipped(int cx,
+                        int cy,
+                        int r,
+                        uint16_t c,
+                        int clip_x0,
+                        int clip_y0,
+                        int clip_x1,
+                        int clip_y1) noexcept {
+        if (r < 0) return;
+        const int cx0 = std::max(0, clip_x0);
+        const int cy0 = std::max(0, clip_y0);
+        const int cx1 = std::min(static_cast<int>(w), clip_x1);
+        const int cy1 = std::min(static_cast<int>(h), clip_y1);
+        if (cx0 >= cx1 || cy0 >= cy1) return;
+        if (r == 0) {
+            put_clipped(cx, cy, c, cx0, cy0, cx1, cy1);
+            return;
+        }
+        int x = r;
+        int y = 0;
+        int err = 1 - r;
+        while (x >= y) {
+            put_clipped(cx + x, cy + y, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx + y, cy + x, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx - y, cy + x, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx - x, cy + y, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx - x, cy - y, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx - y, cy - x, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx + y, cy - x, c, cx0, cy0, cx1, cy1);
+            put_clipped(cx + x, cy - y, c, cx0, cy0, cx1, cy1);
+            ++y;
+            if (err < 0) {
+                err += 2 * y + 1;
+            } else {
+                --x;
+                err += 2 * (y - x) + 1;
+            }
+        }
+    }
+
     inline void blend_put(uint32_t x, uint32_t y, Rgb src, uint8_t alpha) noexcept {
         if (x < w && y < h) {
             uint16_t &dst = pixels[static_cast<size_t>(y) * w + x];

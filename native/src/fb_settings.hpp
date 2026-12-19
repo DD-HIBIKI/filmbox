@@ -204,6 +204,9 @@ struct Settings {
     int wb_shift_r = 0;             // Fujifilm Red-Cyan WB shift (-4..+4)
     int wb_shift_b = 0;             // Fujifilm Blue-Amber WB shift (-4..+4)
     bool ultra_hdr = true;          // iPhone/Android ISO 21496-1 Ultra HDR Gain Map JPEG (default ON)
+    bool level_guide = false;       // Dual-axis electronic level overlay (default OFF)
+    double level_roll_offset = 0.0; // Reserved roll zero-calibration offset in degrees (-15..+15)
+    double level_pitch_offset = 0.0; // Reserved pitch zero-calibration offset in degrees (-15..+15)
 
     // Unknown top-level JSON fields preserved raw so forward/backward compat never drops user keys.
     std::map<std::string, std::string> extra_raw_json;
@@ -501,6 +504,16 @@ inline Settings parse_settings_json(std::string_view json_text,
             }
         } else if (k == "ultra_hdr") {
             if (auto b = json_detail::parse_bool(raw)) s.ultra_hdr = *b;
+        } else if (k == "level_guide") {
+            if (auto b = json_detail::parse_bool(raw)) s.level_guide = *b;
+        } else if (k == "level_roll_offset") {
+            if (auto v = json_detail::parse_strict_double(raw); v && *v >= -15.0 && *v <= 15.0) {
+                s.level_roll_offset = *v;
+            }
+        } else if (k == "level_pitch_offset") {
+            if (auto v = json_detail::parse_strict_double(raw); v && *v >= -15.0 && *v <= 15.0) {
+                s.level_pitch_offset = *v;
+            }
         } else {
             s.extra_raw_json[k] = raw;
         }
@@ -544,7 +557,10 @@ inline std::string serialize_settings_json(const Settings &s) {
     os << "  \"wb_mode\": " << s.wb_mode << ",\n";
     os << "  \"wb_shift_r\": " << s.wb_shift_r << ",\n";
     os << "  \"wb_shift_b\": " << s.wb_shift_b << ",\n";
-    os << "  \"ultra_hdr\": " << (s.ultra_hdr ? "true" : "false");
+    os << "  \"ultra_hdr\": " << (s.ultra_hdr ? "true" : "false") << ",\n";
+    os << "  \"level_guide\": " << (s.level_guide ? "true" : "false") << ",\n";
+    os << "  \"level_roll_offset\": " << fmt_zoom(s.level_roll_offset) << ",\n";
+    os << "  \"level_pitch_offset\": " << fmt_zoom(s.level_pitch_offset);
     for (const auto &[k, raw] : s.extra_raw_json) {
         os << ",\n  " << json_detail::escape_json_string(k) << ": " << raw;
     }

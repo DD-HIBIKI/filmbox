@@ -81,3 +81,8 @@ add_executable(hdr_tests tests/hdr_tests.cpp)
 target_link_libraries(hdr_tests PRIVATE fb_core Threads::Threads)
 target_compile_options(hdr_tests PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME hdr_tests COMMAND hdr_tests)
+
+add_executable(imu_tests tests/imu_tests.cpp)
+target_link_libraries(imu_tests PRIVATE fb_core Threads::Threads)
+target_compile_options(imu_tests PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME imu_tests COMMAND imu_tests)

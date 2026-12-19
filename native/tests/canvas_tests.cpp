@@ -97,9 +97,85 @@ static void test_ui_screens_smoke() {
     fb::draw_look_picker(c, {"NORMAL", "LUT:fuji_classic_chrome", "LUT:p_nn_abpy"}, 1, s.filter,
                          frame.data(), 320, 170, false);
     fb::draw_mode_menu(c, fb::Mode::Photo, 0);
-    fb::draw_settings_menu(c, s, 0);
-    fb::draw_settings_menu(c, s, fb::kSettingsItemCount - 1);
+    fb::draw_settings_menu(c, s, 0, true);
+    fb::draw_settings_menu(c, s, fb::kSetLevelGuide, false);  // NO IMU state
+    fb::draw_settings_menu(c, s, fb::kSettingsItemCount - 1, true);
     assert(fb::Canvas::text3_width("FILMBOX") > 20);
+    assert(fb::kSettingsItemCount == 16);
+    assert(fb::kShortcutCount == 23);
+
+    // Line & circle clipping primitives must never write outside clip rect
+    fb::Canvas lc(40, 40);
+    const uint16_t kBg = fb::pack565(10, 10, 10);
+    const uint16_t kFg = fb::pack565(0, 255, 0);
+    lc.clear(kBg);
+    lc.line_clipped(-10, -10, 50, 50, kFg, 10, 10, 30, 30);
+    assert(lc.pixels[5 * 40 + 5] == kBg);
+    assert(lc.pixels[15 * 40 + 15] == kFg);
+    assert(lc.pixels[35 * 40 + 35] == kBg);
+    lc.clear(kBg);
+    lc.circle_clipped(20, 20, 10, kFg, 15, 15, 25, 25);
+    assert(lc.pixels[10 * 40 + 20] == kBg);  // clipped outside [15,25)
+
+    // Multi-axis level overlay: Scheme E (locked & tilted) + Scheme C (overhead) on both views
+    auto count_color = [](const fb::Canvas &cv, uint16_t col,
+                          uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> int {
+        int n = 0;
+        for (uint32_t y = y0; y < y1 && y < cv.h; ++y) {
+            for (uint32_t x = x0; x < x1 && x < cv.w; ++x) {
+                if (cv.pixels[static_cast<size_t>(y) * cv.w + x] == col) ++n;
+            }
+        }
+        return n;
+    };
+
+    s.level_guide = true;
+    ui.imu_available = true;
+    ui.level_valid = true;
+    ui.status = "READY";
+    for (const char *view : {"sublcd", "ovf"}) {
+        s.ui_view = view;
+        // Scheme E locked green
+        ui.level_overhead = false;
+        ui.level_locked = true;
+        ui.level_roll_deg = 0.0f;
+        ui.level_pitch_deg = 0.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedGreen, 79, 21, 315, 151) > 40);
+
+        // Scheme E tilted (white wings + amber pill)
+        ui.level_locked = false;
+        ui.level_roll_deg = 7.0f;
+        ui.level_pitch_deg = 5.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedAmber, 160, 115, 315, 151) > 10);
+
+        // Scheme C overhead bullseye (locked green & tilted amber)
+        ui.level_overhead = true;
+        ui.level_locked = true;
+        ui.level_flat_x_deg = 0.0f;
+        ui.level_flat_y_deg = 0.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedGreen, 79, 21, 315, 151) > 60);
+
+        ui.level_locked = false;
+        ui.level_flat_x_deg = 7.0f;
+        ui.level_flat_y_deg = 5.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedAmber, 79, 21, 315, 151) > 20);
+    }
+
+    // Level overlay must stay hidden during shutter/ritual frames even when level_guide=true
+    s.ui_view = "sublcd";
+    ui.level_overhead = false;
+    ui.level_locked = true;
+    fb::Canvas c_off(320, 170), c_on(320, 170);
+    s.level_guide = false;
+    fb::draw_shutter_curtain(c_off, s, ui, frame.data(), 320, 170, false, 0.5f);
+    s.level_guide = true;
+    fb::draw_shutter_curtain(c_on, s, ui, frame.data(), 320, 170, false, 0.5f);
+    assert(c_off.pixels == c_on.pixels);
+    s.level_guide = false;
 
     // Smoke-test all 5 analog Film Ritual animations in both Option C (sublcd) & Option B (ovf)
     s.roll_number = 2;

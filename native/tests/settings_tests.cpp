@@ -57,6 +57,9 @@ static void test_filmbox_091_compat() {
     assert(s.wb_shift_r == 0);
     assert(s.wb_shift_b == 0);
     assert(s.ultra_hdr == true);
+    assert(s.level_guide == false);
+    assert(std::abs(s.level_roll_offset - 0.0) < 1e-6);
+    assert(std::abs(s.level_pitch_offset - 0.0) < 1e-6);
     assert(s.extra_raw_json.count("custom_future_key") == 1);
     assert(s.extra_raw_json.at("custom_flag") == "false");
 
@@ -74,6 +77,9 @@ static void test_filmbox_091_compat() {
     s.wb_shift_r = 2;
     s.wb_shift_b = -3;
     s.ultra_hdr = false;
+    s.level_guide = true;
+    s.level_roll_offset = 1.5;
+    s.level_pitch_offset = -2.25;
     std::string serialized = fb::serialize_settings_json(s);
     auto s2 = fb::parse_settings_json(serialized, filters);
     assert(s2.filter == "LUT:p_nn_abpy");
@@ -92,6 +98,9 @@ static void test_filmbox_091_compat() {
     assert(s2.wb_shift_r == 2);
     assert(s2.wb_shift_b == -3);
     assert(s2.ultra_hdr == false);
+    assert(s2.level_guide == true);
+    assert(std::abs(s2.level_roll_offset - 1.5) < 1e-6);
+    assert(std::abs(s2.level_pitch_offset - (-2.25)) < 1e-6);
     assert(s2.extra_raw_json.at("custom_future_key") == R"({"nested": [1, 2, 3]})");
     assert(s2.extra_raw_json.at("custom_flag") == "false");
 }
@@ -106,7 +115,10 @@ static void test_validation_and_corrupt_json() {
   "preview_fps": 144,
   "zoom": 9.9,
   "colour_fix": -1,
-  "render": "vulkan"
+  "render": "vulkan",
+  "level_guide": 1,
+  "level_roll_offset": 99.0,
+  "level_pitch_offset": "nan"
 })";
     auto s = fb::parse_settings_json(bad_vals, filters);
     assert(s.sound == false);  // numeric 0 bool fallback
@@ -117,6 +129,9 @@ static void test_validation_and_corrupt_json() {
     assert(std::abs(s.zoom - 1.0) < 1e-6);
     assert(s.colour_fix == 2);
     assert(s.render == "auto");
+    assert(s.level_guide == true);  // numeric 1 bool fallback
+    assert(std::abs(s.level_roll_offset - 0.0) < 1e-6);
+    assert(std::abs(s.level_pitch_offset - 0.0) < 1e-6);
 
     // Completely broken JSON falls back cleanly to defaults
     auto s_broken = fb::parse_settings_json("{not valid json", filters);

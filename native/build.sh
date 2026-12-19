@@ -108,8 +108,8 @@ if needs_rebuild "$BUILD_DIR/fb_film_cpu.o" src/fb_film_cpu.cpp src/fb_film_cpu.
 fi
 
 # Always build & run portable unit tests
-for t in settings_tests geometry_tests canvas_tests qr_tests hdr_tests; do
-  if needs_rebuild "$BUILD_DIR/$t" "tests/${t}.cpp" src/fb_audio.hpp src/fb_date_stamp.hpp src/fb_hdr.hpp src/fb_settings.hpp src/fb_geometry.hpp src/fb_canvas.hpp src/fb_ui.hpp src/fb_debounce.hpp src/fb_log.hpp src/fb_qr.hpp src/font.inc; then
+for t in settings_tests geometry_tests canvas_tests qr_tests hdr_tests imu_tests; do
+  if needs_rebuild "$BUILD_DIR/$t" "tests/${t}.cpp" src/fb_audio.hpp src/fb_date_stamp.hpp src/fb_hdr.hpp src/fb_imu.hpp src/fb_settings.hpp src/fb_geometry.hpp src/fb_canvas.hpp src/fb_ui.hpp src/fb_debounce.hpp src/fb_log.hpp src/fb_os.hpp src/fb_qr.hpp src/font.inc; then
     echo "  CXX $t"
     g++ $CXXFLAGS "tests/${t}.cpp" -lpthread -o "$BUILD_DIR/$t"
   fi
@@ -173,7 +173,7 @@ if needs_rebuild "$BUILD_DIR/fb_video.o" src/fb_video.cpp src/fb_video.hpp src/f
   echo "  CXX src/fb_video.cpp"
   g++ $CXXFLAGS -c src/fb_video.cpp -o "$BUILD_DIR/fb_video.o"
 fi
-if needs_rebuild "$BUILD_DIR/main.o" src/main.cpp src/fb_audio.hpp src/fb_camera.hpp src/fb_canvas.hpp src/fb_date_stamp.hpp src/fb_debounce.hpp src/fb_display.hpp src/fb_film.hpp src/fb_film_cpu.hpp src/fb_film_gpu.hpp src/fb_gallery.hpp src/fb_geometry.hpp src/fb_hdr.hpp src/fb_jpeg.hpp src/fb_log.hpp src/fb_lut.hpp src/fb_os.hpp src/fb_qr.hpp src/fb_settings.hpp src/fb_ui.hpp src/fb_video.hpp src/fb_wifi_share.hpp src/font.inc; then
+if needs_rebuild "$BUILD_DIR/main.o" src/main.cpp src/fb_audio.hpp src/fb_camera.hpp src/fb_canvas.hpp src/fb_date_stamp.hpp src/fb_debounce.hpp src/fb_display.hpp src/fb_film.hpp src/fb_film_cpu.hpp src/fb_film_gpu.hpp src/fb_gallery.hpp src/fb_geometry.hpp src/fb_hdr.hpp src/fb_imu.hpp src/fb_jpeg.hpp src/fb_log.hpp src/fb_lut.hpp src/fb_os.hpp src/fb_qr.hpp src/fb_settings.hpp src/fb_ui.hpp src/fb_video.hpp src/fb_wifi_share.hpp src/font.inc; then
   echo "  CXX src/main.cpp"
   g++ $CXXFLAGS $CAM_CFLAGS $TJ_CFLAGS $GL_CFLAGS -c src/main.cpp -o "$BUILD_DIR/main.o"
 fi

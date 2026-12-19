@@ -87,6 +87,15 @@ struct UiState {
     std::string status = "READY";
     bool status_error = false;
     bool has_luts = false;
+    bool imu_available = false;
+    bool level_valid = false;
+    bool level_locked = false;
+    bool level_overhead = false;
+    float level_roll_deg = 0.0f;
+    float level_pitch_deg = 0.0f;
+    float level_flat_x_deg = 0.0f;
+    float level_flat_y_deg = 0.0f;
+    bool hide_level_overlay = false;
 };
 
 struct ViewRect {
@@ -211,6 +220,194 @@ inline void draw_ovf_brackets(Canvas &c, uint32_t x, uint32_t y, uint32_t rw, ui
     c.rect(mx + 2, my, 2, 1, col);
     c.rect(mx, my - 3, 1, 2, col);
     c.rect(mx, my + 2, 1, 2, col);
+}
+
+// Multi-axis electronic level overlay anchored to the active viewfinder center.
+// Default (Scheme E): Open-center wide split horizon (24 px clear focus window, 68 px span)
+// + outer fixed '+' reference ticks + bottom-right 3x5 micro angle pill.
+// Auto-switches to Scheme C bullseye crosshair when |pitch| > 70 deg (overhead/flatlay).
+inline void draw_level_overlay(Canvas &c,
+                               const UiState &st,
+                               uint32_t ix,
+                               uint32_t iy,
+                               uint32_t iw,
+                               uint32_t ih,
+                               uint32_t clip_y0,
+                               uint32_t clip_y1,
+                               uint32_t bracket_right,
+                               uint32_t bracket_bottom,
+                               uint32_t bracket_leg,
+                               bool pill_blocked) {
+    if (!st.level_valid || st.hide_level_overlay || iw < 56u || ih < 40u) return;
+
+    const int cx = static_cast<int>(ix + iw / 2u);
+    const int cy = static_cast<int>(iy + ih / 2u);
+    const int cx0 = static_cast<int>(ix) + 2;
+    const int cy0 = static_cast<int>(clip_y0);
+    const int cx1 = static_cast<int>(ix + iw) - 2;
+    const int cy1 = static_cast<int>(clip_y1);
+    if (cx0 >= cx1 || cy0 >= cy1) return;
+
+    static constexpr uint16_t kShadow = pack565(12, 14, 18);
+    const bool locked = st.level_locked;
+
+    auto shadow_line = [&](int x0, int y0, int x1, int y1, uint16_t col, int sdx = 0, int sdy = 1) {
+        c.line_clipped(x0 + sdx, y0 + sdy, x1 + sdx, y1 + sdy, kShadow, cx0, cy0, cx1, cy1);
+        c.line_clipped(x0, y0, x1, y1, col, cx0, cy0, cx1, cy1);
+    };
+
+    if (st.level_overhead) {
+        // Scheme C — Bullseye 2D Crosshair (auto-activated at |pitch| > 70 deg)
+        const int r_outer = std::min(16, std::max(10, std::min(static_cast<int>(iw), static_cast<int>(ih)) / 4));
+        const uint16_t ring_col = locked ? palette::kLedGreen : palette::kSilverMid;
+
+        c.circle_clipped(cx, cy + 1, r_outer, kShadow, cx0, cy0, cx1, cy1);
+        // 4 cardinal ticks spanning r_outer - 3 .. r_outer + 4 (shadows before foreground)
+        const int t_in = r_outer - 3;
+        const int t_out = r_outer + 4;
+        c.line_clipped(cx - t_out, cy + 1, cx - t_in, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx + t_in, cy + 1, cx + t_out, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx + 1, cy - t_out, cx + 1, cy - t_in, kShadow, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx + 1, cy + t_in, cx + 1, cy + t_out, kShadow, cx0, cy0, cx1, cy1);
+
+        c.circle_clipped(cx, cy, r_outer, ring_col, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx - t_out, cy, cx - t_in, cy, ring_col, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx + t_in, cy, cx + t_out, cy, ring_col, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx, cy - t_out, cx, cy - t_in, ring_col, cx0, cy0, cx1, cy1);
+        c.line_clipped(cx, cy + t_in, cx, cy + t_out, ring_col, cx0, cy0, cx1, cy1);
+
+        if (!locked) {
+            // Subtle fixed center reference cross when target reticle has drifted off-center
+            c.line_clipped(cx - 3, cy + 1, cx + 3, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + 1, cy - 3, cx + 1, cy + 3, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx - 3, cy, cx + 3, cy, palette::kSilverMid, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx, cy - 3, cx, cy + 3, palette::kSilverMid, cx0, cy0, cx1, cy1);
+        }
+
+        // Floating r=5 target reticle (1.0 px/deg, clamped inside outer ring)
+        int tx = cx;
+        int ty = cy;
+        const uint16_t ret_col = locked ? palette::kLedGreen : palette::kLedAmber;
+        if (!locked) {
+            float fx = st.level_flat_x_deg;
+            float fy = st.level_flat_y_deg;
+            const float max_r = static_cast<float>(std::max(4, r_outer - 2));
+            const float dist = std::hypot(fx, fy);
+            if (dist > max_r && dist > 1e-4f) {
+                fx *= max_r / dist;
+                fy *= max_r / dist;
+            }
+            tx = cx + static_cast<int>(std::lround(fx));
+            ty = cy + static_cast<int>(std::lround(fy));
+        }
+
+        c.circle_clipped(tx, ty + 1, 5, kShadow, cx0, cy0, cx1, cy1);
+        if (locked) {
+            c.circle_clipped(tx, ty, 5, ret_col, cx0, cy0, cx1, cy1);
+            // Solid green bullseye core when locked flat
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    c.put_clipped(cx + dx, cy + dy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+                }
+            }
+            c.put_clipped(cx - 2, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.put_clipped(cx + 2, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.put_clipped(cx, cy - 2, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.put_clipped(cx, cy + 2, palette::kLedGreen, cx0, cy0, cx1, cy1);
+        } else {
+            // Shadows first, then crisp foreground ring + 4 reticle ticks + center dot
+            c.line_clipped(tx - 7, ty + 1, tx - 4, ty + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx + 4, ty + 1, tx + 7, ty + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx + 1, ty - 7, tx + 1, ty - 4, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx + 1, ty + 4, tx + 1, ty + 7, kShadow, cx0, cy0, cx1, cy1);
+            c.put_clipped(tx, ty + 1, kShadow, cx0, cy0, cx1, cy1);
+
+            c.circle_clipped(tx, ty, 5, ret_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx - 7, ty, tx - 4, ty, ret_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx + 4, ty, tx + 7, ty, ret_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx, ty - 7, tx, ty - 4, ret_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(tx, ty + 4, tx, ty + 7, ret_col, cx0, cy0, cx1, cy1);
+            c.put_clipped(tx, ty, ret_col, cx0, cy0, cx1, cy1);
+        }
+    } else {
+        // Scheme E — Open-Center Wide Split Horizon (r = 12..34 px, 24 px clear center)
+        const int max_half = std::max(24, static_cast<int>(iw / 2u) - 10);
+        const int r_ref = std::min(37, max_half);
+        const int r_out = std::min(34, r_ref - 3);
+        const int r_in = std::min(12, std::max(6, r_out / 3));
+        const uint16_t line_col = locked ? palette::kLedGreen : palette::kPaper;
+
+        // Fixed outer '+' reference brackets at cx +- r_ref (shadows before foreground)
+        for (int side : {-1, 1}) {
+            const int rx = cx + side * r_ref;
+            c.line_clipped(rx - 2, cy + 1, rx + 2, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(rx + 1, cy - 3, rx + 1, cy + 3, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(rx - 2, cy, rx + 2, cy, line_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(rx, cy - 3, rx, cy + 3, line_col, cx0, cy0, cx1, cy1);
+        }
+
+        if (locked) {
+            // Dead-flat green horizon lock (zero 1-px stair-step jitter) + crisp 2-px inner serifs
+            c.line_clipped(cx - r_out, cy + 1, cx - r_in, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + r_in, cy + 1, cx + r_out, cy + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx - r_in + 1, cy - 2, cx - r_in + 1, cy - 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + r_in + 1, cy - 2, cx + r_in + 1, cy - 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx - r_out, cy, cx - r_in, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + r_in, cy, cx + r_out, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx - r_in, cy - 2, cx - r_in, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + r_in, cy - 2, cx + r_in, cy, palette::kLedGreen, cx0, cy0, cx1, cy1);
+        } else {
+            const float roll_clamped = std::clamp(st.level_roll_deg, -60.0f, 60.0f);
+            const float rad = -roll_clamped * (3.14159265f / 180.0f);
+            const float ca = std::cos(rad);
+            const float sa = std::sin(rad);
+            const float p_dy = std::clamp(st.level_pitch_deg * 0.85f, -20.0f, 20.0f);
+
+            const int lx0 = cx + static_cast<int>(std::lround(-static_cast<float>(r_out) * ca));
+            const int ly0 = cy + static_cast<int>(std::lround(p_dy - static_cast<float>(r_out) * sa));
+            const int lx1 = cx + static_cast<int>(std::lround(-static_cast<float>(r_in) * ca));
+            const int ly1 = cy + static_cast<int>(std::lround(p_dy - static_cast<float>(r_in) * sa));
+
+            const int rx0 = cx + static_cast<int>(std::lround(static_cast<float>(r_in) * ca));
+            const int ry0 = cy + static_cast<int>(std::lround(p_dy + static_cast<float>(r_in) * sa));
+            const int rx1 = cx + static_cast<int>(std::lround(static_cast<float>(r_out) * ca));
+            const int ry1 = cy + static_cast<int>(std::lround(p_dy + static_cast<float>(r_out) * sa));
+
+            shadow_line(lx0, ly0, lx1, ly1, palette::kPaper, 0, 1);
+            shadow_line(rx0, ry0, rx1, ry1, palette::kPaper, 0, 1);
+        }
+    }
+
+    // Bottom-right 3x5 micro angle pill tucked beside the lower-right OVF L-bracket
+    if (!pill_blocked) {
+        char pill[24];
+        uint16_t txt_col = palette::kLedAmber;
+        uint16_t border_col = palette::kGunmetal;
+        if (locked) {
+            std::snprintf(pill, sizeof(pill), "LVL 0.0");
+            txt_col = palette::kLedGreen;
+            border_col = palette::kLedGreen;
+        } else if (st.level_overhead) {
+            const int xi = static_cast<int>(std::lround(st.level_flat_x_deg));
+            const int yi = static_cast<int>(std::lround(st.level_flat_y_deg));
+            std::snprintf(pill, sizeof(pill), "X%+d Y%+d", xi, yi);
+        } else {
+            const int ri = static_cast<int>(std::lround(st.level_roll_deg));
+            const int pi = static_cast<int>(std::lround(st.level_pitch_deg));
+            std::snprintf(pill, sizeof(pill), "R%+d P%+d", ri, pi);
+        }
+        const uint32_t pw = Canvas::text3_width(pill) + 8u;
+        constexpr uint32_t kPh = 11u;
+        if (bracket_right > bracket_leg + pw + 3u && bracket_bottom >= kPh) {
+            const uint32_t px = bracket_right - bracket_leg - 3u - pw;
+            const uint32_t py = bracket_bottom - kPh;
+            if (px >= ix + 4u && py >= clip_y0 && py + kPh <= clip_y1 + 2u) {
+                c.blend_rect(px, py, pw, kPh, palette::kPanelTint, 200);
+                c.frame_rect(px, py, pw, kPh, border_col);
+                c.text3(px + 4u, py + 3u, pill, txt_col);
+            }
+        }
+    }
 }
 
 inline void draw_film_carton_card(Canvas &c,
@@ -452,6 +649,13 @@ inline void draw_live_ui_option_c(Canvas &c,
     if (iw > 24u && ih > 20u) {
         draw_ovf_brackets(c, ix + 8u, iy + 8u, iw - 16u, ih - 16u, palette::kPaper, 8);
     }
+    if (s.level_guide && st.level_valid && !st.hide_level_overlay && frame_rgb && iw > 56u && ih > 40u) {
+        const bool toast_vis = (!st.status.empty() && st.status != "READY");
+        draw_level_overlay(c, st, ix, iy, iw, ih,
+                           iy + 2u, iy + ih - 2u,
+                           ix + iw - 8u, iy + ih - 8u, 8u,
+                           toast_vis);
+    }
 
     // Live REC tally pill or Fujifilm EV/WB recipe pill inside viewfinder top-left
     if (st.recording) {
@@ -525,6 +729,13 @@ inline void draw_live_ui_option_b(Canvas &c,
     const uint32_t bx = (iw > 24u) ? (ix + 8u) : 12u;
     const uint32_t bw = (iw > 24u) ? (iw - 16u) : (c.w - 24u);
     draw_ovf_brackets(c, bx, 26u, bw, c.h - 52u, palette::kPaper, 9);
+    if (s.level_guide && st.level_valid && !st.hide_level_overlay && frame_rgb && bw > 56u && c.h > 88u) {
+        const bool toast_vis = (!st.status.empty() && st.status != "READY");
+        draw_level_overlay(c, st, bx, 26u, bw, c.h - 52u,
+                           24u, c.h - 22u,
+                           bx + bw, c.h - 26u, 9u,
+                           toast_vis);
+    }
 
     // 3. Seamless edge-to-edge Fujifilm X100 top-deck HUD bar mating cleanly into the corner silver dial
     const int cx = static_cast<int>(c.w) - 1;
@@ -835,6 +1046,7 @@ inline void draw_shutter_curtain(Canvas &c,
                                  float close_frac) {
     UiState pressed = st;
     pressed.shutter_pressed = true;
+    pressed.hide_level_overlay = true;
     pressed.status = "READY";
     draw_live_ui(c, s, pressed, frame_rgb, fw, fh, frame_bgr);
 
@@ -867,6 +1079,7 @@ inline void draw_film_develop_frame(Canvas &c,
                                     std::string_view phase_label) {
     UiState clean = st;
     clean.busy = true;
+    clean.hide_level_overlay = true;
     clean.status = "READY";
     draw_live_ui(c, s, clean, nullptr, 0, 0, false);
 
@@ -942,6 +1155,7 @@ inline void draw_film_advance_slide(Canvas &c,
                                     float slide_t) {
     UiState clean = st;
     clean.busy = true;
+    clean.hide_level_overlay = true;
     clean.status = "READY";
     draw_live_ui(c, s, clean, nullptr, 0, 0, false);
 
@@ -989,6 +1203,7 @@ inline void draw_quick_review(Canvas &c,
                               std::string_view badge_text) {
     UiState clean = st;
     clean.busy = false;
+    clean.hide_level_overlay = true;
     clean.status = "READY";
     draw_live_ui(c, s, clean, nullptr, 0, 0, false);
 
@@ -1038,6 +1253,7 @@ inline void draw_roll_rewind_ceremony(Canvas &c,
                                       float progress) {
     UiState clean = st;
     clean.busy = true;
+    clean.hide_level_overlay = true;
     clean.status = "READY";
     draw_live_ui(c, s, clean, nullptr, 0, 0, false);
 
@@ -1112,7 +1328,7 @@ struct ShortcutEntry {
     uint16_t accent;
 };
 
-inline constexpr std::array<ShortcutEntry, 22> kShortcuts{{
+inline constexpr std::array<ShortcutEntry, 23> kShortcuts{{
     {"6 / ENTER",   "SHUTTER / START-STOP REC",   palette::kFujiRedHi},
     {"SPACE",       "SHUTTER / STOP RECORDING",   palette::kFujiRedHi},
     {"1 / 3 / 4",   "PHOTO / VIDEO / TIMELAPSE",  palette::kFujiRedHi},
@@ -1129,6 +1345,7 @@ inline constexpr std::array<ShortcutEntry, 22> kShortcuts{{
     {"C",           "SKY COLOUR FIX (OFF-HIGH)",  palette::kLedAmber},
     {"S",           "CAMERA SETTINGS MENU",       palette::kPaper},
     {"T",           "VIEW: SUB-LCD / FULL OVF",   palette::kPaper},
+    {"V",           "MULTI-AXIS LEVEL ON/OFF",    palette::kLedGreen},
     {"8",           "X100 SOUND / MIC ON-MUTE",   palette::kPaper},
     {"9 / G",       "PHOTO & VIDEO GALLERY",      palette::kLedGreen},
     {"W",           "WIFI QR SHARE + LUT UPLOAD", palette::kLedGreen},
@@ -1301,11 +1518,27 @@ inline void draw_mode_menu(Canvas &c, Mode active_mode, size_t selected) {
     c.text3(8, c.h - 9u, "1 / 3 / 4 OR ;/. + ENTER TO SELECT   ESC CLOSE", palette::kMuted);
 }
 
-inline constexpr size_t kSettingsItemCount = 15;
+inline constexpr size_t kSetUltraHdr = 0;
+inline constexpr size_t kSetEvComp = 1;
+inline constexpr size_t kSetWhiteBal = 2;
+inline constexpr size_t kSetWbShiftR = 3;
+inline constexpr size_t kSetWbShiftB = 4;
+inline constexpr size_t kSetQuickReview = 5;
+inline constexpr size_t kSetReviewTime = 6;
+inline constexpr size_t kSetQuartzDate = 7;
+inline constexpr size_t kSetViewFraming = 8;
+inline constexpr size_t kSetSound = 9;
+inline constexpr size_t kSetSkyFix = 10;
+inline constexpr size_t kSetRender = 11;
+inline constexpr size_t kSetUiLayout = 12;
+inline constexpr size_t kSetLevelGuide = 13;
+inline constexpr size_t kSetNewRoll = 14;
+inline constexpr size_t kSetKeyShortcuts = 15;
+inline constexpr size_t kSettingsItemCount = 16;
 
 // Fujifilm X-Pro3 Camera Settings Menu (key S) using large crisp 5x7 pixel font throughout
 // for effortless arm's-length legibility on the 320x170 LCD.
-inline void draw_settings_menu(Canvas &c, const Settings &s, size_t selected) {
+inline void draw_settings_menu(Canvas &c, const Settings &s, size_t selected, bool imu_available = true) {
     c.leatherette(0, 0, c.w, c.h);
     c.brushed_silver(0, 0, c.w, 16);
     c.rect(5, 5, 5, 5, palette::kFujiRed);
@@ -1369,6 +1602,8 @@ inline void draw_settings_menu(Canvas &c, const Settings &s, size_t selected) {
          palette::kLedGreen},
         {"UI LAYOUT",     (s.ui_view == "ovf") ? "FULL OVF" : "SUB-LCD",
          palette::kPaper},
+        {"LEVEL GUIDE",   !imu_available ? "NO IMU" : (s.level_guide ? "ON" : "OFF"),
+         !imu_available ? palette::kDimText : (s.level_guide ? palette::kLedGreen : palette::kMuted)},
         {"NEW ROLL",      roll_s,
          palette::kLedAmber},
         {"KEY SHORTCUTS", "OPEN",

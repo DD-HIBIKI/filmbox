@@ -16,6 +16,7 @@
 #include "fb_gallery.hpp"
 #include "fb_geometry.hpp"
 #include "fb_hdr.hpp"
+#include "fb_imu.hpp"
 #include "fb_jpeg.hpp"
 #include "fb_log.hpp"
 #include "fb_lut.hpp"
@@ -444,6 +445,27 @@ int main(int argc, char **argv) {
             std::cout << "alsa_capture=" << (alsa.empty() ? "none" : alsa) << "\n";
             auto alsa_play = fb::detect_alsa_playback_device();
             std::cout << "alsa_playback=" << (alsa_play.empty() ? "default" : alsa_play) << "\n";
+            fb::ImuMonitor imu_diag;
+            imu_diag.probe();
+            imu_diag.set_rotation(settings.rotation);
+            imu_diag.set_offsets(static_cast<float>(settings.level_roll_offset),
+                                 static_cast<float>(settings.level_pitch_offset));
+            const auto &ii = imu_diag.info();
+            std::cout << "imu=" << (ii.available ? "ok" : "none")
+                      << " name=" << (ii.name.empty() ? "none" : ii.name)
+                      << " sysfs=" << (ii.sysfs_dir.empty() ? "none" : ii.sysfs_dir.string())
+                      << " dev=" << (ii.dev_node.empty() ? "none" : ii.dev_node.string())
+                      << " gyro=" << (ii.has_gyro ? "yes" : "no")
+                      << " note=" << ii.note << "\n";
+            if (auto p = imu_diag.sample_once()) {
+                std::ostringstream is;
+                is << std::fixed << std::setprecision(2)
+                   << "accel(" << p->raw_accel_ms2.x << "," << p->raw_accel_ms2.y << "," << p->raw_accel_ms2.z << ")"
+                   << " roll=" << p->roll_deg << "deg pitch=" << p->pitch_deg << "deg"
+                   << " overhead=" << (p->overhead ? 1 : 0)
+                   << " locked=" << (p->locked ? 1 : 0);
+                std::cout << "imu_sample=" << is.str() << "\n";
+            }
             std::cout << "lan_ip=" << fb::detect_lan_ip() << "\n";
             std::cout << "luts_found=" << luts.size() << "\n";
             std::cout << "settings.filter=" << settings.filter
@@ -464,6 +486,8 @@ int main(int argc, char **argv) {
                       << " wb=" << fb::kWbModeNames[static_cast<size_t>(std::clamp(settings.wb_mode, 0, 5))]
                       << " wb_shift=" << settings.wb_shift_r << "," << settings.wb_shift_b
                       << " ultra_hdr=" << (settings.ultra_hdr ? "true" : "false")
+                      << " level_guide=" << (settings.level_guide ? "true" : "false")
+                      << " level_off=" << settings.level_roll_offset << "," << settings.level_pitch_offset
                       << " roll=" << settings.roll_number << ":" << settings.roll_exp << "/36\n";
             std::cout << "mem=" << fb::mem_snapshot() << " " << fb::proc_mem_str() << "\n";
             return 0;
@@ -476,6 +500,22 @@ int main(int argc, char **argv) {
         fb::KeyboardHandle kb;
         if (!opt.headless) {
             kb = fb::open_keyboard(opt.key_path);
+        }
+        fb::ImuMonitor imu;
+        if (!opt.headless) {
+            imu.probe();
+            imu.set_rotation(settings.rotation);
+            imu.set_offsets(static_cast<float>(settings.level_roll_offset),
+                            static_cast<float>(settings.level_pitch_offset));
+            if (imu.available()) {
+                imu.start();
+            }
+            const auto &ii = imu.info();
+            fb::log_event("IMU",
+                          std::string("available=") + (ii.available ? "1" : "0") +
+                              " name=" + (ii.name.empty() ? "none" : ii.name) +
+                              " gyro=" + (ii.has_gyro ? "1" : "0") +
+                              " note=" + ii.note);
         }
 
         {
@@ -690,8 +730,35 @@ int main(int argc, char **argv) {
             return preview_lut.get();
         };
 
+        auto sync_imu_active = [&]() {
+            const bool want = imu.available() && settings.level_guide &&
+                              overlay == Overlay::None &&
+                              !quick_review_active && !roll_rewind_active && !ui.busy;
+            imu.set_active(want);
+        };
+        sync_imu_active();
+
         auto draw_current_frame = [&]() {
             if (!display) return;
+            sync_imu_active();
+            ui.imu_available = imu.available();
+            const bool show_level = imu.available() && settings.level_guide &&
+                                    overlay == Overlay::None &&
+                                    !quick_review_active && !roll_rewind_active && !ui.busy;
+            if (show_level) {
+                const auto pose = imu.snapshot();
+                ui.level_valid = pose.valid;
+                ui.level_locked = pose.locked;
+                ui.level_overhead = pose.overhead;
+                ui.level_roll_deg = pose.roll_deg;
+                ui.level_pitch_deg = pose.pitch_deg;
+                ui.level_flat_x_deg = pose.flat_x_deg;
+                ui.level_flat_y_deg = pose.flat_y_deg;
+                ui.hide_level_overlay = false;
+            } else {
+                ui.level_valid = false;
+                ui.hide_level_overlay = true;
+            }
             ui.filter_count = filters.size();
             auto fit = std::find(filters.begin(), filters.end(), settings.filter);
             ui.filter_idx = (fit != filters.end()) ? static_cast<size_t>(fit - filters.begin()) : 0u;
@@ -721,7 +788,7 @@ int main(int argc, char **argv) {
             } else if (overlay == Overlay::ModeMenu) {
                 fb::draw_mode_menu(canvas, ui.mode, mode_sel);
             } else if (overlay == Overlay::SettingsMenu) {
-                fb::draw_settings_menu(canvas, settings, settings_sel);
+                fb::draw_settings_menu(canvas, settings, settings_sel, ui.imu_available);
             } else if (overlay == Overlay::Gallery && gallery) {
                 gallery->draw(canvas);
             } else if (overlay == Overlay::WifiShare && wifi_server) {
@@ -864,6 +931,7 @@ int main(int argc, char **argv) {
             ui.filter_idx = (fit_cur != filters.end()) ? static_cast<size_t>(fit_cur - filters.begin()) : 0u;
             ui.active_engine = (settings.render == "gpu") ? "GPU" : "CPU";
             ui.busy = true;
+            sync_imu_active();
 
             // Snapshot frozen live-viewfinder frame for curtain blink & darkroom develop canvas
             std::vector<uint8_t> frozen_rgb;
@@ -1118,6 +1186,7 @@ int main(int argc, char **argv) {
                 }
             }
             ui.busy = false;
+            sync_imu_active();
             fb::reclaim_heap();
             if (display && has_drawn_frame) draw_current_frame();
             drain_stale_keys();
@@ -1586,16 +1655,25 @@ int main(int argc, char **argv) {
                             settings.render = kEng[idx];
                             break;
                         }
-                        case 12:  // UI LAYOUT (sublcd / ovf)
+                        case fb::kSetUiLayout:  // UI LAYOUT (sublcd / ovf)
                             settings.ui_view = (settings.ui_view == "ovf") ? "sublcd" : "ovf";
                             settings.clean_ui = (settings.ui_view == "ovf");
                             break;
-                        case 13:  // FILM ROLL -> load fresh 36-exp roll
+                        case fb::kSetLevelGuide:  // LEVEL GUIDE (ON/OFF; NO IMU if sensor absent)
+                            if (!imu.available()) {
+                                play_dial();
+                                draw_current_frame();
+                                return;
+                            }
+                            settings.level_guide = !settings.level_guide;
+                            sync_imu_active();
+                            break;
+                        case fb::kSetNewRoll:  // FILM ROLL -> load fresh 36-exp roll
                             settings.roll_exp = 0;
                             settings.roll_number = (settings.roll_number % 99) + 1;
                             if (!opt.headless) sound_engine.play(fb::SoundId::FilmWind, settings.sound);
                             break;
-                        case 14:  // KEY SHORTCUTS -> open full scrollable reference page
+                        case fb::kSetKeyShortcuts:  // KEY SHORTCUTS -> open full scrollable reference page
                             help_sel = 0;
                             help_return_to_settings = true;
                             overlay = Overlay::Help;
@@ -1606,7 +1684,7 @@ int main(int argc, char **argv) {
                             break;
                     }
                     mark_dirty();
-                    if (settings_sel != 13 && (settings_sel != 9 || settings.sound)) {
+                    if (settings_sel != fb::kSetNewRoll && (settings_sel != fb::kSetSound || settings.sound)) {
                         play_dial();
                     }
                     draw_current_frame();
@@ -1781,6 +1859,18 @@ int main(int argc, char **argv) {
                     play_dial();
                     set_status(settings.ui_view == "ovf" ? "VIEW: FULL OVF" : "VIEW: X-PRO3 SUB-LCD", 2);
                     break;
+                case KEY_V:
+                    if (!imu.available()) {
+                        play_dial();
+                        set_status("NO IMU SENSOR", 2, true);
+                    } else {
+                        settings.level_guide = !settings.level_guide;
+                        mark_dirty();
+                        play_dial();
+                        sync_imu_active();
+                        set_status(settings.level_guide ? "LEVEL GUIDE: ON" : "LEVEL GUIDE: OFF", 2);
+                    }
+                    break;
                 case KEY_C: {
                     settings.colour_fix = (settings.colour_fix + 1) % static_cast<int>(fb::kColourFixSkyLift.size());
                     mark_dirty();
@@ -1822,6 +1912,7 @@ int main(int argc, char **argv) {
                 case KEY_R:
                     settings.rotation = (settings.rotation == 180) ? 0 : 180;
                     camera.set_rotation(settings.rotation);
+                    imu.set_rotation(settings.rotation);
                     mark_dirty();
                     play_dial();
                     set_status("ROTATE " + std::to_string(settings.rotation), 2);
@@ -2100,6 +2191,7 @@ int main(int argc, char **argv) {
         }
 
         flush_settings(true);
+        imu.stop();
         sound_engine.shutdown();
         film_renderer.shutdown();
         camera.shutdown();
