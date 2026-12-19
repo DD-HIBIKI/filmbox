@@ -91,6 +91,7 @@ struct UiState {
     bool level_valid = false;
     bool level_locked = false;
     bool level_overhead = false;
+    int level_portrait = 0;       // 0 = landscape, +1 = portrait CW (+90 deg), -1 = portrait CCW (-90 deg)
     float level_roll_deg = 0.0f;
     float level_pitch_deg = 0.0f;
     float level_flat_x_deg = 0.0f;
@@ -225,7 +226,8 @@ inline void draw_ovf_brackets(Canvas &c, uint32_t x, uint32_t y, uint32_t rw, ui
 // Multi-axis electronic level overlay anchored to the active viewfinder center.
 // Default (Scheme E): Open-center wide split horizon (24 px clear focus window, 68 px span)
 // + outer fixed '+' reference ticks + bottom-right 3x5 micro angle pill.
-// Auto-switches to Scheme C bullseye crosshair when |pitch| > 70 deg (overhead/flatlay).
+// Auto-rotates vertically when held in portrait (+-90 deg with hysteresis) and
+// auto-switches to Scheme C bullseye crosshair when |pitch| > 70 deg (overhead/flatlay).
 inline void draw_level_overlay(Canvas &c,
                                const UiState &st,
                                uint32_t ix,
@@ -329,8 +331,62 @@ inline void draw_level_overlay(Canvas &c,
             c.line_clipped(tx, ty + 4, tx, ty + 7, ret_col, cx0, cy0, cx1, cy1);
             c.put_clipped(tx, ty, ret_col, cx0, cy0, cx1, cy1);
         }
+    } else if (st.level_portrait != 0) {
+        // Scheme E (Portrait) — Open-Center Vertical Split Horizon (auto-rotated +-90 deg)
+        const int max_half = std::max(24, static_cast<int>(ih / 2u) - 10);
+        const int r_ref = std::min(37, max_half);
+        const int r_out = std::min(34, r_ref - 3);
+        const int r_in = std::min(12, std::max(6, r_out / 3));
+        const uint16_t line_col = locked ? palette::kLedGreen : palette::kPaper;
+
+        // Fixed outer '+' reference brackets at (cx, cy +- r_ref) (shadows before foreground)
+        for (int side : {-1, 1}) {
+            const int ry = cy + side * r_ref;
+            c.line_clipped(cx - 3, ry + 1, cx + 3, ry + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + 1, ry - 2, cx + 1, ry + 2, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx - 3, ry, cx + 3, ry, line_col, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx, ry - 2, cx, ry + 2, line_col, cx0, cy0, cx1, cy1);
+        }
+
+        if (locked) {
+            // Dead-vertical green horizon lock + crisp 2-px inner serifs pointing toward world-UP
+            // (Portrait CW +1 -> sky is screen left -x; Portrait CCW -1 -> sky is screen right +x)
+            const int up_dx = (st.level_portrait > 0) ? -1 : 1;
+            const int sx0 = std::min(cx, cx + up_dx * 2);
+            const int sx1 = std::max(cx, cx + up_dx * 2);
+            c.line_clipped(cx + 1, cy - r_out, cx + 1, cy - r_in, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx + 1, cy + r_in, cx + 1, cy + r_out, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(sx0, cy - r_in + 1, sx1, cy - r_in + 1, kShadow, cx0, cy0, cx1, cy1);
+            c.line_clipped(sx0, cy + r_in + 1, sx1, cy + r_in + 1, kShadow, cx0, cy0, cx1, cy1);
+
+            c.line_clipped(cx, cy - r_out, cx, cy - r_in, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(cx, cy + r_in, cx, cy + r_out, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(sx0, cy - r_in, sx1, cy - r_in, palette::kLedGreen, cx0, cy0, cx1, cy1);
+            c.line_clipped(sx0, cy + r_in, sx1, cy + r_in, palette::kLedGreen, cx0, cy0, cx1, cy1);
+        } else {
+            const float roll_clamped = std::clamp(st.level_roll_deg, -60.0f, 60.0f);
+            const float rad = roll_clamped * (3.14159265f / 180.0f);
+            const float ca = std::cos(rad);
+            const float sa = std::sin(rad);
+            // Lens pitched up (+pitch) shifts the real horizon toward ground (+x for CW, -x for CCW).
+            const float p_dx = std::clamp(st.level_pitch_deg * 0.85f, -20.0f, 20.0f) *
+                               static_cast<float>(st.level_portrait > 0 ? 1 : -1);
+
+            const int tx0 = cx + static_cast<int>(std::lround(p_dx - static_cast<float>(r_out) * sa));
+            const int ty0 = cy + static_cast<int>(std::lround(-static_cast<float>(r_out) * ca));
+            const int tx1 = cx + static_cast<int>(std::lround(p_dx - static_cast<float>(r_in) * sa));
+            const int ty1 = cy + static_cast<int>(std::lround(-static_cast<float>(r_in) * ca));
+
+            const int bx0 = cx + static_cast<int>(std::lround(p_dx + static_cast<float>(r_in) * sa));
+            const int by0 = cy + static_cast<int>(std::lround(static_cast<float>(r_in) * ca));
+            const int bx1 = cx + static_cast<int>(std::lround(p_dx + static_cast<float>(r_out) * sa));
+            const int by1 = cy + static_cast<int>(std::lround(static_cast<float>(r_out) * ca));
+
+            shadow_line(tx0, ty0, tx1, ty1, palette::kPaper, 1, 0);
+            shadow_line(bx0, by0, bx1, by1, palette::kPaper, 1, 0);
+        }
     } else {
-        // Scheme E — Open-Center Wide Split Horizon (r = 12..34 px, 24 px clear center)
+        // Scheme E (Landscape) — Open-Center Wide Split Horizon (r = 12..34 px, 24 px clear center)
         const int max_half = std::max(24, static_cast<int>(iw / 2u) - 10);
         const int r_ref = std::min(37, max_half);
         const int r_out = std::min(34, r_ref - 3);

@@ -134,8 +134,9 @@ struct ImuPose {
     bool locked = false;          // Level-locked (with hysteresis) -> green UI highlight
     bool overhead = false;        // |pitch| > 70 deg (hysteresis 65/70) -> Scheme C bullseye
     bool using_gyro = false;      // True when 6-axis complementary fusion is active
-    float roll_deg = 0.0f;        // Horizon roll (+ = right side dipped; wing tilts up-right)
-    float pitch_deg = 0.0f;       // Horizon pitch (+ = lens tilted up; horizon shifts down)
+    int portrait = 0;             // 0 = landscape, +1 = portrait CW (+90 deg), -1 = portrait CCW (-90 deg)
+    float roll_deg = 0.0f;        // Roll relative to active orientation (+ = CW from level)
+    float pitch_deg = 0.0f;       // Horizon pitch (+ = lens tilted up; horizon shifts toward ground)
     float flat_x_deg = 0.0f;      // Overhead flatlay X tilt (+ = right side dipped)
     float flat_y_deg = 0.0f;      // Overhead flatlay Y tilt (+ = top/bottom plane tilt)
     Vec3f raw_accel_ms2{};        // Latest mapped body accel (m/s^2), useful for --diagnose
@@ -159,6 +160,10 @@ class ImuFusion {
 public:
     static constexpr float kOverheadEnterDeg = 70.0f;
     static constexpr float kOverheadExitDeg = 65.0f;
+    static constexpr float kPortraitEnterMinDeg = 60.0f;
+    static constexpr float kPortraitEnterMaxDeg = 120.0f;
+    static constexpr float kPortraitExitMinDeg = 50.0f;
+    static constexpr float kPortraitExitMaxDeg = 130.0f;
     static constexpr float kHorizonRollLockInDeg = 1.2f;
     static constexpr float kHorizonRollLockOutDeg = 1.8f;
     static constexpr float kHorizonPitchLockInDeg = 1.5f;
@@ -182,6 +187,8 @@ public:
         gyro_bias_ = {0.0f, 0.0f, 0.0f};
         overhead_ = false;
         locked_ = false;
+        portrait_ = 0;
+        last_raw_roll_deg_ = 0.0f;
         last_pose_ = {};
     }
 
@@ -275,9 +282,10 @@ public:
         const float pitch = std::clamp(raw_pitch - pitch_offset_deg_, -90.0f, 90.0f);
 
         // Preserve stable roll near overhead pole; overhead bullseye takes over above 70 deg.
-        float roll = last_pose_.roll_deg;
+        float raw_roll = last_raw_roll_deg_;
         if (xy_norm > 0.05f) {
-            roll = wrap_deg(std::atan2(-ux, uy) * kImuRadToDeg - roll_offset_deg_);
+            raw_roll = wrap_deg(std::atan2(-ux, uy) * kImuRadToDeg - roll_offset_deg_);
+            last_raw_roll_deg_ = raw_roll;
         }
 
         const float abs_z = std::max(0.05f, std::abs(uz));
@@ -293,6 +301,36 @@ public:
             overhead_ = false;
             locked_ = false;
         }
+
+        // Portrait auto-switch with 10 deg hysteresis around +-90 deg (enter [60, 120], exit outside [50, 130]).
+        if (!overhead_ && xy_norm > 0.05f) {
+            int next_portrait = portrait_;
+            if (portrait_ == 1) {
+                if (raw_roll < kPortraitExitMinDeg || raw_roll > kPortraitExitMaxDeg) {
+                    next_portrait = 0;
+                }
+            } else if (portrait_ == -1) {
+                if (raw_roll > -kPortraitExitMinDeg || raw_roll < -kPortraitExitMaxDeg) {
+                    next_portrait = 0;
+                }
+            }
+            if (next_portrait == 0) {
+                if (raw_roll >= kPortraitEnterMinDeg && raw_roll <= kPortraitEnterMaxDeg) {
+                    next_portrait = 1;
+                } else if (raw_roll <= -kPortraitEnterMinDeg && raw_roll >= -kPortraitEnterMaxDeg) {
+                    next_portrait = -1;
+                }
+            }
+            if (next_portrait != portrait_) {
+                portrait_ = next_portrait;
+                locked_ = false;
+            }
+        }
+
+        // Relative roll from active horizon reference (0 deg landscape, +90 deg portrait CW, -90 deg portrait CCW).
+        const float roll = (portrait_ == 1)
+                               ? wrap_deg(raw_roll - 90.0f)
+                               : ((portrait_ == -1) ? wrap_deg(raw_roll + 90.0f) : raw_roll);
 
         // Level-lock hysteresis so green indicator never chatters on the threshold boundary.
         if (overhead_) {
@@ -314,6 +352,7 @@ public:
         out.locked = locked_;
         out.overhead = overhead_;
         out.using_gyro = have_gyro;
+        out.portrait = portrait_;
         out.roll_deg = roll;
         out.pitch_deg = pitch;
         out.flat_x_deg = flat_x;
@@ -351,6 +390,8 @@ private:
     Vec3f gyro_bias_{0.0f, 0.0f, 0.0f};
     bool overhead_ = false;
     bool locked_ = false;
+    int portrait_ = 0;
+    float last_raw_roll_deg_ = 0.0f;
     ImuPose last_pose_{};
 };
 

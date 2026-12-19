@@ -473,6 +473,7 @@ int main(int argc, char **argv) {
                 is << std::fixed << std::setprecision(2)
                    << "accel(" << p->raw_accel_ms2.x << "," << p->raw_accel_ms2.y << "," << p->raw_accel_ms2.z << ")"
                    << " roll=" << p->roll_deg << "deg pitch=" << p->pitch_deg << "deg"
+                   << " orient=" << (p->portrait > 0 ? "PORT_CW" : (p->portrait < 0 ? "PORT_CCW" : "LAND"))
                    << " overhead=" << (p->overhead ? 1 : 0)
                    << " locked=" << (p->locked ? 1 : 0);
                 std::cout << "imu_sample=" << is.str() << "\n";
@@ -761,6 +762,7 @@ int main(int argc, char **argv) {
                 ui.level_valid = pose.valid;
                 ui.level_locked = pose.locked;
                 ui.level_overhead = pose.overhead;
+                ui.level_portrait = pose.portrait;
                 ui.level_roll_deg = pose.roll_deg;
                 ui.level_pitch_deg = pose.pitch_deg;
                 ui.level_flat_x_deg = pose.flat_x_deg;

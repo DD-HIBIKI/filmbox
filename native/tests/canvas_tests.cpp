@@ -147,12 +147,29 @@ static void test_ui_screens_smoke() {
 
         // Scheme E tilted (white wings + amber pill)
         ui.level_locked = false;
+        ui.level_portrait = 0;
+        ui.level_roll_deg = 7.0f;
+        ui.level_pitch_deg = 5.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedAmber, 160, 115, 315, 151) > 10);
+
+        // Scheme E Portrait CW (+1) locked green & Portrait CCW (-1) tilted
+        ui.level_portrait = 1;
+        ui.level_locked = true;
+        ui.level_roll_deg = 0.0f;
+        ui.level_pitch_deg = 0.0f;
+        fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
+        assert(count_color(c, fb::palette::kLedGreen, 79, 21, 315, 151) > 40);
+
+        ui.level_portrait = -1;
+        ui.level_locked = false;
         ui.level_roll_deg = 7.0f;
         ui.level_pitch_deg = 5.0f;
         fb::draw_live_ui(c, s, ui, frame.data(), 320, 170, false);
         assert(count_color(c, fb::palette::kLedAmber, 160, 115, 315, 151) > 10);
 
         // Scheme C overhead bullseye (locked green & tilted amber)
+        ui.level_portrait = 0;
         ui.level_overhead = true;
         ui.level_locked = true;
         ui.level_flat_x_deg = 0.0f;
@@ -167,9 +184,70 @@ static void test_ui_screens_smoke() {
         assert(count_color(c, fb::palette::kLedAmber, 79, 21, 315, 151) > 20);
     }
 
+    // Direct geometry checks for Portrait CW (+1) vs Portrait CCW (-1) vertical wings, serifs & pitch shift
+    {
+        fb::Canvas pc(200, 140);
+        const uint16_t kDark = fb::pack565(30, 34, 40);
+        fb::UiState pst;
+        pst.level_valid = true;
+        pst.level_overhead = false;
+
+        // Portrait CW (+1) locked: vertical green wings at x=100, open center at (100,70), left-pointing UP serif
+        pc.clear(kDark);
+        pst.level_portrait = 1;
+        pst.level_locked = true;
+        pst.level_roll_deg = 0.0f;
+        pst.level_pitch_deg = 0.0f;
+        fb::draw_level_overlay(pc, pst, 0, 0, 200, 140, 2, 138, 192, 132, 8, true);
+        assert(pc.pixels[70 * 200 + 100] == kDark);                              // Open center clear
+        assert(pc.pixels[(70 - 20) * 200 + 100] == fb::palette::kLedGreen);      // Top vertical wing
+        assert(pc.pixels[(70 + 20) * 200 + 100] == fb::palette::kLedGreen);      // Bottom vertical wing
+        assert(pc.pixels[(70 - 11) * 200 + (100 - 2)] == fb::palette::kLedGreen); // World-UP (-x) serif (r_in=11)
+        assert(pc.pixels[(70 - 11) * 200 + (100 + 2)] != fb::palette::kLedGreen);
+
+        // Portrait CCW (-1) locked: right-pointing world-UP (+x) serif
+        pc.clear(kDark);
+        pst.level_portrait = -1;
+        fb::draw_level_overlay(pc, pst, 0, 0, 200, 140, 2, 138, 192, 132, 8, true);
+        assert(pc.pixels[(70 - 20) * 200 + 100] == fb::palette::kLedGreen);
+        assert(pc.pixels[(70 - 11) * 200 + (100 + 2)] == fb::palette::kLedGreen); // World-UP (+x) serif (r_in=11)
+        assert(pc.pixels[(70 - 11) * 200 + (100 - 2)] != fb::palette::kLedGreen);
+
+        // Pitch up (+10 deg) shifts horizon RIGHT (+x) in Portrait CW and LEFT (-x) in Portrait CCW
+        pc.clear(kDark);
+        pst.level_locked = false;
+        pst.level_roll_deg = 0.0f;
+        pst.level_pitch_deg = 10.0f;
+        pst.level_portrait = 1;
+        fb::draw_level_overlay(pc, pst, 0, 0, 200, 140, 2, 138, 192, 132, 8, true);
+        assert(count_color(pc, fb::palette::kPaper, 105, 36, 114, 104) > 20);    // Shifted right (+x)
+        assert(count_color(pc, fb::palette::kPaper, 86, 36, 95, 104) == 0);
+
+        pc.clear(kDark);
+        pst.level_portrait = -1;
+        fb::draw_level_overlay(pc, pst, 0, 0, 200, 140, 2, 138, 192, 132, 8, true);
+        assert(count_color(pc, fb::palette::kPaper, 86, 36, 95, 104) > 20);      // Shifted left (-x)
+        assert(count_color(pc, fb::palette::kPaper, 105, 36, 114, 104) == 0);
+
+        // CW roll (+15 deg) in both portrait orientations tilts top wing LEFT (-x) and bottom wing RIGHT (+x)
+        for (int pdir : {1, -1}) {
+            pc.clear(kDark);
+            pst.level_locked = false;
+            pst.level_portrait = pdir;
+            pst.level_roll_deg = 15.0f;
+            pst.level_pitch_deg = 0.0f;
+            fb::draw_level_overlay(pc, pst, 0, 0, 200, 140, 2, 138, 192, 132, 8, true);
+            assert(count_color(pc, fb::palette::kPaper, 85, 36, 99, 60) > 10);   // Top wing tilted left (-x)
+            assert(count_color(pc, fb::palette::kPaper, 101, 80, 115, 104) > 10); // Bottom wing tilted right (+x)
+            assert(count_color(pc, fb::palette::kPaper, 101, 36, 115, 60) == 0);
+            assert(count_color(pc, fb::palette::kPaper, 85, 80, 99, 104) == 0);
+        }
+    }
+
     // Level overlay must stay hidden during shutter/ritual frames even when level_guide=true
     s.ui_view = "sublcd";
     ui.level_overhead = false;
+    ui.level_portrait = 0;
     ui.level_locked = true;
     fb::Canvas c_off(320, 170), c_on(320, 170);
     s.level_guide = false;

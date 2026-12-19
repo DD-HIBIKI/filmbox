@@ -168,6 +168,116 @@ static void test_fusion_gyro_and_overhead_hysteresis() {
     assert(std::abs(p.flat_x_deg) < 0.1f && std::abs(p.flat_y_deg) < 0.1f);
 }
 
+static void test_fusion_portrait_switching() {
+    fb::ImuFusion f;
+    f.set_rotation(180);
+    fb::Vec3f g0{0.0f, 0.0f, 0.0f};
+
+    auto body_to_raw = [](float bx, float by, float bz) -> fb::Vec3f {
+        return {-by, bx, bz};
+    };
+    auto make_acc = [&](float raw_roll_deg, float pitch_deg = 0.0f) -> fb::Vec3f {
+        const float rr = raw_roll_deg * fb::kImuDegToRad;
+        const float pr = pitch_deg * fb::kImuDegToRad;
+        const float xy = fb::kImuGravity * std::cos(pr);
+        return body_to_raw(-xy * std::sin(rr), xy * std::cos(rr), -fb::kImuGravity * std::sin(pr));
+    };
+
+    // 1. Cold start in Portrait CW (+90 deg: left edge up -> body (-g, 0, 0) -> raw (0, -g, 0))
+    auto p = f.update(make_acc(90.0f, 0.0f), &g0, 0.02f);
+    assert(p.valid && !p.overhead && p.portrait == 1 && p.locked);
+    assert(std::abs(p.roll_deg) < 0.05f && std::abs(p.pitch_deg) < 0.05f);
+
+    // 2. Cold start in Portrait CCW (-90 deg: right edge up -> body (+g, 0, 0) -> raw (0, +g, 0))
+    f.reset();
+    p = f.update(make_acc(-90.0f, 0.0f), &g0, 0.02f);
+    assert(p.valid && !p.overhead && p.portrait == -1 && p.locked);
+    assert(std::abs(p.roll_deg) < 0.05f && std::abs(p.pitch_deg) < 0.05f);
+
+    // 3. Relative roll & pitch in Portrait CW (+97 deg raw -> +7 deg CW relative, +5 deg pitch)
+    f.reset();
+    p = f.update(make_acc(97.0f, 5.0f), &g0, 0.02f);
+    assert(p.portrait == 1 && !p.locked);
+    assert(std::abs(p.roll_deg - 7.0f) < 0.1f && std::abs(p.pitch_deg - 5.0f) < 0.1f);
+
+    // Calibration offsets cancel tilt back to green lock in portrait too
+    f.set_offsets(7.0f, 5.0f);
+    p = f.update(make_acc(97.0f, 5.0f), &g0, 0.02f);
+    assert(p.portrait == 1 && p.locked);
+    assert(std::abs(p.roll_deg) < 0.1f && std::abs(p.pitch_deg) < 0.1f);
+    f.set_offsets(0.0f, 0.0f);
+
+    // 4. Relative roll & pitch in Portrait CCW (-83 deg raw -> +7 deg CW relative, -5 deg pitch)
+    f.reset();
+    p = f.update(make_acc(-83.0f, -5.0f), &g0, 0.02f);
+    assert(p.portrait == -1 && !p.locked);
+    assert(std::abs(p.roll_deg - 7.0f) < 0.1f && std::abs(p.pitch_deg - (-5.0f)) < 0.1f);
+
+    // 5. Hysteresis sweep: Landscape <-> Portrait CW and Portrait CCW (enter 60..120, exit <50 or >130)
+    f.reset();
+    p = f.update(make_acc(0.0f), nullptr, 0.02f);
+    assert(p.portrait == 0 && p.locked);
+
+    auto settle = [&](float raw_roll_deg, float pitch_deg = 0.0f) -> fb::ImuPose {
+        fb::ImuPose out{};
+        for (int i = 0; i < 45; ++i) {
+            out = f.update(make_acc(raw_roll_deg, pitch_deg), nullptr, 0.02f);
+        }
+        return out;
+    };
+
+    p = settle(55.0f);
+    assert(p.portrait == 0);                      // Still landscape below 60 deg
+    p = settle(65.0f);
+    assert(p.portrait == 1);                      // Switched to Portrait CW
+    assert(std::abs(p.roll_deg - (-25.0f)) < 0.5f);
+    p = settle(55.0f);
+    assert(p.portrait == 1);                      // Held in Portrait CW inside [50, 60] hysteresis band
+    p = settle(45.0f);
+    assert(p.portrait == 0);                      // Exited back to landscape below 50 deg
+
+    // Upside-down (+180 deg) without R-key exits portrait and does NOT falsely lock green
+    p = settle(90.0f);
+    assert(p.portrait == 1 && p.locked);
+    p = settle(135.0f);
+    assert(p.portrait == 0 && !p.locked);
+    p = settle(180.0f);
+    assert(p.portrait == 0 && !p.locked);
+    assert(std::abs(p.roll_deg) > 170.0f);
+
+    // Negative side hysteresis (Portrait CCW)
+    f.reset();
+    p = settle(-55.0f);
+    assert(p.portrait == 0);
+    p = settle(-65.0f);
+    assert(p.portrait == -1);
+    assert(std::abs(p.roll_deg - 25.0f) < 0.5f);
+    p = settle(-55.0f);
+    assert(p.portrait == -1);
+    p = settle(-45.0f);
+    assert(p.portrait == 0);
+
+    // 6. R-key 180 deg flip in Portrait CW instantaneously flips to Portrait CCW and stays locked
+    f.reset();
+    f.set_rotation(180);
+    const fb::Vec3f acc_cw = make_acc(90.0f, 0.0f);
+    p = f.update(acc_cw, &g0, 0.02f);
+    assert(p.portrait == 1 && p.locked);
+    f.set_rotation(0);
+    p = f.update(acc_cw, &g0, 0.02f);
+    assert(p.portrait == -1 && p.locked && std::abs(p.roll_deg) < 0.1f);
+    f.set_rotation(180);
+
+    // 7. Portrait CW -> Overhead flatlay -> Exit back to Landscape cleanly
+    f.reset();
+    p = f.update(make_acc(90.0f, 0.0f), nullptr, 0.02f);
+    assert(p.portrait == 1 && !p.overhead);
+    p = settle(90.0f, -75.0f);
+    assert(p.overhead);
+    p = settle(0.0f, -50.0f);
+    assert(!p.overhead && p.portrait == 0);
+}
+
 static void test_iio_probe_and_monitor_lifecycle() {
     fs::path tmp_root = fs::temp_directory_path() / "fb_native_imu_test";
     std::error_code ec;
@@ -246,6 +356,7 @@ int main() {
     test_axis_map_parse();
     test_fusion_horizon_and_rotation();
     test_fusion_gyro_and_overhead_hysteresis();
+    test_fusion_portrait_switching();
     test_iio_probe_and_monitor_lifecycle();
     std::cout << "imu_tests PASSED\n";
     return 0;
