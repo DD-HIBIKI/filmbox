@@ -114,6 +114,42 @@
 3. 水平仪方向不对时（S3 拿法/贴装方向不同）：串口发 `VF LEVEL AXES <映射>`（如 `-y,+x,+z`），或 `VF LEVEL OFFSET <roll> <pitch>` 调零；`VF IMU` 可看当前读数。进入 vf 前先在空闲状态发 `VF LEVEL ON/OFF` 只调开关。
 4. 默认：水平仪关、电量显示常开、fps=15、共享 token 沿用 `~/.config/filmbox/share_token`。
 
+## 第三轮（2026-12-20 01:15–01:45）：腰平视角水平仪 / mDNS / SAVING 动画 / 解码优化
+
+### FilmBox 端（已编译并部署到生产 `/usr/bin/filmbox`，sha256 `094accd1…`，旧版备份 `filmbox.bak-20261220-0145`）
+
+- **mDNS 自动发现**（`fb_wifi_share.cpp`，纯 socket 的最小 mDNS responder，无外部依赖）：
+  - 服务名 `_filmbox._tcp.local`，实例 `filmbox._filmbox._tcp.local`，目标主机 `filmbox.local`，端口 = 绑定端口（8765）；
+  - TXT：`path=/live.mjpg`、`fit=135x240`、`live=1|0`；**仅当 LIVE 模式激活时**才在 TXT 里附 `key=<token>`（WifiShare 模式下不泄露 token）；
+  - 响应 PTR/SRV/TXT/A 查询（包含一个 4 记录应答），并在启动、`live_` 状态变化、每 5 秒发一次组播公告；TTL=5s 让 token 变化尽快生效；
+  - 5353 端口 bind/join 失败时只记 `[MDNS]` 日志，不影响 Web 服务。
+  - 已用 CPZ 本机原始 mDNS 查询验证：返回 256 B 响应，含 PTR/SRV/TXT(`live=1`+`key=…`)/A(192.168.1.6)。
+  - 生产实例默认在 `W`→`L` 进入 LIVE 后才启动 WifiShareServer → mDNS 也随之开始广播。
+- 该轮其它修改：上一轮的 `POST /shoot`、`quick_review` 帧推流保持；`send_live` 增加 `source WxH` 日志（live 226×170 ↔ review 239×180）。
+
+### StickS3 端（**代码已完成并编译，因 S3 进入浅睡/COM3 暂不可用，尚未烧录，待明天上机验证**）
+
+- **SAVING 动画（替换“完全定住的画面”）**：快门按下后先黑屏 280 ms；随后把最后一帧整体压暗（RGB565 5/16），在画面中央绘制绿色描边的 `SAVING` + 循环省略号（按 250 ms 节拍），跟随服务端缓存帧持续刷新；当帧内容从冻结变为新帧（回看帧或实时帧恢复）时自动退出，6 s 超时兜底；POST 失败/409 立即取消并显示 `BUSY`/`SHOT ERR`。
+- **JPEG 解码换用 ESP32-S3 ROM `esp_rom_tjpgd_prepare/decomp`**（`<esp_rom_tjpgd.h>`，替代 M5GFX 的 lgfx_tjpgd 软件解码），预期降低 decode_ms；若实测无改善可回退到上一版解码。
+- **推屏优化**：`receive()` 内 `startWrite()` 持有整个流会话，解码下一帧（PSRAM 双缓冲）与上一帧 `pushImageDMA` 的 SPI 传输重叠；每帧推屏前 `waitDMA()`，退出循环后 `waitDMA()+endWrite()`。实测数据待上机（`[VF] decode_ms/display_ms`）。
+- **腰平 90° 水平仪轴映射（默认 `-y,+z,-x`）**：
+  - 用户确认：S3 屏幕朝上水平放置、摇杆端在人的左手侧；S3 板级坐标（M5Unified：X 右 / Y 上（摇杆端）/ Z 出屏）映射到 CPZ 相机体坐标（Right, Up, Out）：`Right_cam = -Y_s3`、`Up_cam = +Z_s3`、`Out_cam = -X_s3` → `VF LEVEL AXES -y,+z,-x`；
+  - 叠加绘制改到 240×135 的“用户视角/相机画面”坐标系，再按与画面相同的 90° 旋转映射进 135×240 物理缓冲：S3 平放、摇杆在左时，水平线在用户眼里是横的，文字（电量、角度胶囊、SAVING、BUSY）方向也是正的；
+  - **NVS 键改为新的 `fb_axes2`**，默认 `-y,+z,-x`；旧固件写过的 `fb_axes=+x,+y,+z` 会被忽略，烧录新固件后无需手动设置。若实际方向反了/转了 90°，仍可用串口 `VF LEVEL AXES <映射>` 或 `VF LEVEL OFFSET/CAL` 热调（`VF IMU` 可看原始 accel/gyro 与 roll/pitch/flat）。
+- **mDNS 发现**：取景器连接流程先按 NVS 的 host 直连；host/key 为空或直连失败时调用 `MDNS.queryService("filmbox","tcp")`，取第一个服务的 IP、端口与 TXT `key`（若存在），更新并持久化 `fb_host/fb_port/fb_key` 后重连；返回 403 时也会尝试用 mDNS 刷新 key。新增串口命令 `VF DISCOVER`（空闲时可手动触发并打印结果）。
+  - 这样“两边打开功能即可无感连接”：CPZ 按 `W`→`L` 进入 LIVE 广播 `_filmbox._tcp`；S3 长按摇杆进入取景器，直连不上或没配对就自动发现并拿到 key。
+- **电量图标**：>20% 绿色、≤20% 电池图标与百分比变红；不再用琥珀色，也不做自动降亮/降帧。充电时仍显示 `%+`。
+- 构建结果（本地 `.pio/build/usb/firmware.bin`，2026-12-20 01:42，**1,897,424 B / 60.3% of 3 MB**，RAM 21.7%）。
+
+### 待明天上机验证清单
+
+1. 插 USB 后 `cd D:\VibeCoding\2026\2026-06\Sidekick\sticks3 && pio run -e usb -t upload --upload-port COM3`（或 `pio run -e ota -t upload --upload-port 192.168.1.221`，需 S3 空闲且未浅睡）。
+2. 串口：`VF STATUS` → 应显示 `axes=map1,2,0/-1,+1,-1`；`VF LEVEL ON`；进 LIVE 后看水平线是否水平、抬头/低头/左右倾斜方向是否正确；若反了用 `VF LEVEL AXES` 调整并回报。
+3. 按快门：应看到黑一下 → 压暗的 `SAVING…` 动画 → 回看约 1 s → 回到实时；连续按第二次应显示 `BUSY`。
+4. `[VF]` 日志对比 `decode_ms / display_ms / fps`，确认 ROM 解码与 DMA 重叠的收益（上一版：decode≈24–27 ms、display≈13–14 ms、15 fps）。
+5. `VF DISCOVER` 与断网/改 IP 场景测试 mDNS 无感重连；从 CPZ `vf.log` 看 `[MDNS] advertising …` 和 S3 串口 `[VF] mdns -> 192.168.1.6:8765 key=yes`。
+6. 电量降到 20% 以下时电池图标/百分比变红。
+
 ## 未完成 / 建议下一步
 
 - Phase 2 剩余：mDNS 发现、vf 期间 OTA（当前 vf 下 OTA 端口不监听，升级需先长按摇杆退出）、IMU 自动旋转（用 IMU 自动切换画面方向——当前不做，用水平仪替代）。

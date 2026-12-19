@@ -2,6 +2,8 @@
 #include "fb_gallery.hpp"
 #include "fb_jpeg.hpp"
 #include <charconv>
+#include <chrono>
+#include <cctype>
 #include "fb_log.hpp"
 #include "fb_lut.hpp"
 #include "fb_settings.hpp"
@@ -458,6 +460,226 @@ bool WifiShareServer::token_valid(const std::string &candidate) const noexcept {
     return !token_.empty() && ct_equal(candidate, token_);
 }
 
+// -------- Minimal mDNS responder so StickS3 viewfinders can auto-discover FilmBox --------
+namespace mdns_detail {
+void put_name(std::vector<uint8_t> &out, const char *name) {
+    const char *p = name;
+    while (*p) {
+        const char *dot = std::strchr(p, '.');
+        const size_t len = dot ? static_cast<size_t>(dot - p) : std::strlen(p);
+        if (len == 0 || len > 63) break;
+        out.push_back(static_cast<uint8_t>(len));
+        out.insert(out.end(), p, p + len);
+        if (!dot) break;
+        p = dot + 1;
+    }
+    out.push_back(0);
+}
+void put16(std::vector<uint8_t> &v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x));
+}
+void put32(std::vector<uint8_t> &v, uint32_t x) {
+    put16(v, static_cast<uint16_t>(x >> 16));
+    put16(v, static_cast<uint16_t>(x));
+}
+void put_txt(std::vector<uint8_t> &v, const std::string &s) {
+    if (s.size() > 255) return;
+    v.push_back(static_cast<uint8_t>(s.size()));
+    v.insert(v.end(), s.begin(), s.end());
+}
+std::string read_name(const uint8_t *p, size_t len, size_t off, size_t &next) {
+    std::string name;
+    size_t cur = off;
+    bool jumped = false;
+    next = 0;
+    for (int guard = 0; guard < 128 && cur < len; ++guard) {
+        const uint8_t l = p[cur];
+        if (l == 0) {
+            ++cur;
+            if (!jumped) next = cur;
+            break;
+        }
+        if ((l & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) break;
+            if (!jumped) { next = cur + 2; jumped = true; }
+            cur = ((static_cast<size_t>(l & 0x3F)) << 8) | p[cur + 1];
+            continue;
+        }
+        if (cur + 1 + l > len) break;
+        if (!name.empty()) name.push_back('.');
+        for (size_t i = 0; i < l; ++i)
+            name.push_back(static_cast<char>(std::tolower(p[cur + 1 + i])));
+        cur += 1 + l;
+        if (!jumped) next = cur;
+    }
+    return name;
+}
+uint32_t now_ms() {
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace mdns_detail
+
+void WifiShareServer::start_mdns() {
+    using namespace mdns_detail;
+    if (mdns_running_.load()) return;
+    const size_t colon = host_port_.rfind(':');
+    mdns_ip_ = (colon == std::string::npos) ? host_port_ : host_port_.substr(0, colon);
+    in_addr lan{};
+    if (inet_pton(AF_INET, mdns_ip_.c_str(), &lan) != 1) {
+        log_event("MDNS", "no IPv4; discovery disabled");
+        return;
+    }
+    const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        log_event("MDNS", "socket failed; discovery disabled");
+        return;
+    }
+    int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#ifdef SO_REUSEPORT
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+#endif
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons(5353);
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&bind_addr), sizeof(bind_addr)) < 0) {
+        log_event("MDNS", "bind 5353 failed; discovery disabled");
+        ::close(fd);
+        return;
+    }
+    ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &lan, sizeof(lan));
+    const unsigned char ttl = 255;
+    ::setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    ip_mreq mreq{};
+    mreq.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
+    mreq.imr_interface = lan;
+    if (::setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+        log_event("MDNS", "multicast join failed; discovery disabled");
+        ::close(fd);
+        return;
+    }
+    mdns_fd_ = fd;
+    mdns_running_.store(true);
+    mdns_thread_ = std::thread(&WifiShareServer::mdns_loop, this);
+    log_event("MDNS", "advertising _filmbox._tcp on " + mdns_ip_ + ":" + std::to_string(bound_port_));
+}
+
+void WifiShareServer::stop_mdns() noexcept {
+    mdns_running_.store(false);
+    if (mdns_thread_.joinable()) mdns_thread_.join();
+    if (mdns_fd_ >= 0) {
+        ::close(mdns_fd_);
+        mdns_fd_ = -1;
+    }
+}
+
+void WifiShareServer::mdns_loop() {
+    using namespace mdns_detail;
+    sockaddr_in mcast{};
+    mcast.sin_family = AF_INET;
+    mcast.sin_port = htons(5353);
+    mcast.sin_addr.s_addr = inet_addr("224.0.0.251");
+
+    auto build_response = [&]() {
+        std::vector<uint8_t> r(12, 0);
+        const bool live_now = live_.load();
+        // PTR _filmbox._tcp.local -> filmbox._filmbox._tcp.local
+        put_name(r, "_filmbox._tcp.local");
+        put16(r, 12); put16(r, 1); put32(r, 5);
+        std::vector<uint8_t> rd;
+        put_name(rd, "filmbox._filmbox._tcp.local");
+        put16(r, static_cast<uint16_t>(rd.size()));
+        r.insert(r.end(), rd.begin(), rd.end());
+        // SRV filmbox._filmbox._tcp.local -> filmbox.local:<port>
+        put_name(r, "filmbox._filmbox._tcp.local");
+        put16(r, 33); put16(r, 1); put32(r, 5);
+        rd.clear();
+        put16(rd, 0); put16(rd, 0); put16(rd, bound_port_); put_name(rd, "filmbox.local");
+        put16(r, static_cast<uint16_t>(rd.size()));
+        r.insert(r.end(), rd.begin(), rd.end());
+        // TXT: pairing data is only exposed while LIVE view is active.
+        put_name(r, "filmbox._filmbox._tcp.local");
+        put16(r, 16); put16(r, 1); put32(r, 5);
+        rd.clear();
+        put_txt(rd, "path=/live.mjpg");
+        put_txt(rd, "fit=135x240");
+        put_txt(rd, live_now ? "live=1" : "live=0");
+        if (live_now && !token_.empty()) put_txt(rd, "key=" + token_);
+        put16(r, static_cast<uint16_t>(rd.size()));
+        r.insert(r.end(), rd.begin(), rd.end());
+        // A filmbox.local -> LAN IPv4
+        put_name(r, "filmbox.local");
+        put16(r, 1); put16(r, 1); put32(r, 5);
+        in_addr ip{};
+        inet_pton(AF_INET, mdns_ip_.c_str(), &ip);
+        put16(r, 4);
+        const auto *b = reinterpret_cast<const uint8_t *>(&ip.s_addr);
+        r.insert(r.end(), b, b + 4);
+        r[2] = 0x84; r[3] = 0x00;  // QR=1, AA=1
+        r[4] = 0; r[5] = 0;        // QDCOUNT
+        r[6] = 0; r[7] = 4;        // ANCOUNT
+        r[8] = 0; r[9] = 0; r[10] = 0; r[11] = 0;
+        return r;
+    };
+    auto send_announce = [&]() {
+        const auto r = build_response();
+        ::sendto(mdns_fd_, r.data(), r.size(), 0, reinterpret_cast<const sockaddr *>(&mcast), sizeof(mcast));
+    };
+
+    uint32_t last_announce = now_ms();
+    bool last_live = live_.load();
+    send_announce();
+    uint8_t buf[1500];
+    while (mdns_running_.load()) {
+        pollfd pfd{mdns_fd_, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, 250);
+        const uint32_t now = now_ms();
+        const bool live_now = live_.load();
+        if (live_now != last_live) {
+            last_live = live_now;
+            send_announce();
+            last_announce = now;
+        }
+        if (now - last_announce >= 5000) {
+            send_announce();
+            last_announce = now;
+        }
+        if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+        sockaddr_in from{};
+        socklen_t fromlen = sizeof(from);
+        const ssize_t n = ::recvfrom(mdns_fd_, buf, sizeof(buf), 0,
+                                     reinterpret_cast<sockaddr *>(&from), &fromlen);
+        if (n < 12) continue;
+        const uint16_t flags = static_cast<uint16_t>((buf[2] << 8) | buf[3]);
+        if (flags & 0x8000) continue;  // ignore responses
+        const uint16_t qd = static_cast<uint16_t>((buf[4] << 8) | buf[5]);
+        if (qd == 0) continue;
+        size_t off = 12;
+        bool match = false;
+        for (uint16_t q = 0; q < qd && off + 4 <= static_cast<size_t>(n); ++q) {
+            size_t next = 0;
+            const std::string name = read_name(buf, static_cast<size_t>(n), off, next);
+            if (!next || next + 4 > static_cast<size_t>(n)) break;
+            const uint16_t qtype = static_cast<uint16_t>((buf[next] << 8) | buf[next + 1]);
+            off = next + 4;
+            if (name == "_filmbox._tcp.local" || name == "filmbox._filmbox._tcp.local" ||
+                name == "filmbox.local") {
+                if (qtype == 12 || qtype == 33 || qtype == 16 || qtype == 1 || qtype == 255) match = true;
+            }
+        }
+        if (!match) continue;
+        auto rsp = build_response();
+        rsp[0] = buf[0]; rsp[1] = buf[1];
+        ::sendto(mdns_fd_, rsp.data(), rsp.size(), 0, reinterpret_cast<const sockaddr *>(&mcast), sizeof(mcast));
+        if (from.sin_port != 0 && from.sin_port != htons(5353)) {
+            ::sendto(mdns_fd_, rsp.data(), rsp.size(), 0, reinterpret_cast<const sockaddr *>(&from), sizeof(from));
+        }
+    }
+}
+
 bool WifiShareServer::start(std::string *err_out) {
     if (running_.load()) return true;
     error_.clear();
@@ -512,11 +734,13 @@ bool WifiShareServer::start(std::string *err_out) {
     running_.store(true);
     thread_ = std::thread(&WifiShareServer::serve_loop, this);
     log_event("WIFI", "started " + host_port_ + " root=" + canonical_root_.string());
+    start_mdns();
     return true;
 }
 
 void WifiShareServer::stop() noexcept {
     if (!running_.exchange(false)) return;
+    stop_mdns();
     {
         std::lock_guard lock(mu_);
         if (request_fd_ >= 0) ::shutdown(request_fd_, SHUT_RDWR);

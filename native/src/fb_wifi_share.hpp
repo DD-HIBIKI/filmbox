@@ -72,6 +72,9 @@ private:
     std::atomic<bool> shoot_requested_{false};
     void dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
+    void start_mdns();
+    void stop_mdns() noexcept;
+    void mdns_loop();
     void serve_loop();
     void handle_client(int client_fd);
     bool token_valid(const std::string &candidate) const noexcept;
@@ -91,6 +94,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> luts_changed_{false};
     std::thread thread_;
+    std::thread mdns_thread_;
+    std::atomic<bool> mdns_running_{false};
+    int mdns_fd_ = -1;
+    std::string mdns_ip_;
 };
 
 }  // namespace fb
