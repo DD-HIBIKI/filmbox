@@ -21,3 +21,4 @@ native/build/
 # local credentials and build output
 .device_pass
 *.deb
+originals/
