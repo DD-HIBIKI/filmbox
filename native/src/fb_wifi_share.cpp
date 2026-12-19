@@ -526,6 +526,8 @@ void WifiShareServer::stop() noexcept {
     if (thread_.joinable()) thread_.join();
     for (auto &c : clients_) if (c.thread.joinable()) c.thread.join();
     if (live_.exchange(false)) log_event("LIVE", "stopped");
+    shutter_ready_ = false;
+    shoot_requested_ = false;
     latest_.reset();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -628,11 +630,13 @@ static void fit_portrait(std::vector<uint8_t> &dst, const uint8_t *src, int w, i
     dst.assign(135 * 240 * 3, 0);
     for (int y = 0; y < dh; ++y) {
         const int sx = ((rot == 90 ? y : dh - 1 - y) * 2 + 1) * w * 128 / dh - 128;
-        const int ax = sx & 255;
+        int ix = sx >> 8, ax = sx & 255;
+        if (ix >= w - 1) { ix = w - 2; ax = 255; }
         for (int x = 0; x < dw; ++x) {
             const int sy = ((rot == 90 ? dw - 1 - x : x) * 2 + 1) * h * 128 / dw - 128;
-            const int ay = sy & 255;
-            const auto *p = src + ((sy >> 8) * w + (sx >> 8)) * 3;
+            int iy = sy >> 8, ay = sy & 255;
+            if (iy >= h - 1) { iy = h - 2; ay = 255; }
+            const auto *p = src + (iy * w + ix) * 3;
             auto *out = dst.data() + ((y + (240 - dh) / 2) * 135 + x + (135 - dw) / 2) * 3;
             for (int i = 0; i < 3; ++i) {
                 const int top = p[i] * (256 - ax) + p[i + 3] * ax;
@@ -651,6 +655,7 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
     double enc_ms = 0;
     int sent = 0, encoded = 0;
     bool started = false;
+    uint32_t last_src_w = 0, last_src_h = 0;
     std::shared_ptr<const Frame> previous;
     std::vector<uint8_t> jpeg, portrait;
     int on = 1, buf = 8192;
@@ -690,8 +695,14 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
         }
         // Capture can stop the camera for several seconds. Keep sending the cached JPEG.
         if (previous != frame) {
+            if (frame->w != last_src_w || frame->h != last_src_h) {
+                last_src_w = frame->w;
+                last_src_h = frame->h;
+                log_event("LIVE", "source " + std::to_string(last_src_w) + "x" + std::to_string(last_src_h));
+            }
             auto start = steady_clock::now();
-            const bool fit = rotate && (frame->w == 226 || frame->w == 320) && frame->h == 170;
+        // Live frames are 226x170/320x170; quick-review frames are 240x180.
+        const bool fit = rotate != 0 && frame->w >= 2 && frame->h >= 2;
             if (fit) fit_portrait(portrait, frame->bytes.data(), frame->w, frame->h, rotate);
             jpeg = encode_jpeg_memory(fit ? portrait.data() : frame->bytes.data(),
                                       fit ? 135 : frame->w, fit ? 240 : frame->h, 0,
@@ -794,6 +805,29 @@ void WifiShareServer::handle_client(int client_fd) {
             angle = 0;
         dispatch_live(client_fd, path_part == "/live.mjpg", number("fps", 15, 1, 25),
                       number("q", 72, 30, 90), angle, set_cookie);
+        return;
+    }
+
+    // POST /shoot — remote shutter from the StickS3 viewfinder. Thin atomic flag:
+    // the UI loop consumes it and runs the normal still-capture ritual.
+    if (path_part == "/shoot") {
+        if (method != "POST") {
+            send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "POST required\n");
+            return;
+        }
+        if (!live_.load()) {
+            send_simple_response(client_fd, "503 Service Unavailable", "application/json",
+                                 R"({"ok":false,"error":"live view not active"})");
+            return;
+        }
+        if (!shutter_ready_.load()) {
+            send_simple_response(client_fd, "409 Conflict", "application/json",
+                                 R"({"ok":false,"error":"camera busy"})");
+            return;
+        }
+        shoot_requested_ = true;
+        log_event("LIVE", "shoot requested");
+        send_simple_response(client_fd, "200 OK", "application/json", R"({"ok":true})");
         return;
     }
 

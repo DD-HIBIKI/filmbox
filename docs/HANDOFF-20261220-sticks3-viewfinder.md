@@ -75,8 +75,51 @@
 - CPZ：`/usr/bin/filmbox`（961,752 B，sha256 `3b9b7e41f11b30209b4baeacbbfe0403578274a1fadc0021f1f9ff5a0828fc81`）；旧版备份 `/usr/bin/filmbox.bak-20261219-2359`（961,240 B）。生产实例通过 `/tmp/fb_start.sh` 启动，日志 `~/.local/state/filmbox/camera.log`。
 - StickS3：`pio run -e usb -t upload --upload-port COM3`（PlatformIO 6.1.19 / esptool 4.9.0），`.pio/build/usb/firmware.bin` 1,882,736 B；OTA 在设备空闲且未睡眠时端口 3232 可用（本次 OTA 失败是设备处于浅睡/取景器模式）。
 
+## 第二轮（2026-12-20 00:30–01:00）：快门 / 水平仪 / 电量 / 回看
+
+### 新增功能
+
+- **FilmBox：`POST /shoot?key=<token>`**（`fb_wifi_share.cpp`）
+  - `live_` 未开启 → 503；相机正忙（`ui.busy`）→ 409 `{"ok":false,"error":"camera busy"}`；成功 → 200 `{"ok":true}`，置原子 `shoot_requested_`。
+  - 主循环每轮把 `shutter_ready = overlay==LiveView && !ui.busy && !video_rec.active() && !timelapse.active()` 同步给服务端；消费到请求后先清 `shutter_ready` 再调原本的 `do_capture_photo()`（8MP + LUT + HDR + 胶片过片动画照常）。
+- **FilmBox：快速回看复用**（不新增设置开关，跟随现有 `quick_review` / `quick_review_ms`）
+  - `draw_current_frame()` 在 `quick_review_active` 分支把 `review_rgb`（`239x180`）也 `publish` 给 LIVE viewer；
+  - `send_live` 的 `fit=135x240&rot=…` 条件放宽到任意尺寸（原来只认 226×170/320×170），并对 `fit_portrait` 边界采样做了夹取，避免 4:3 回看帧越界；
+  - 回看期间 LIVE 日志出现 `source 239x180`，约 `quick_review_ms` 后回到 `source 226x170`；拍照的 ~2.2 s 内仍续发缓存帧。
+- **S3：取景器内按键**
+  - 摇杆长按 ≥600 ms：进入取景器（空闲时）/ 返回 Sidekick（取景器内，需先松开再重新长按，避免进入时长按被误判为退出）；
+  - **KEY1（正面键，GPIO11）短按 = 快门**：立即黑屏 280 ms（纯黑帧，黑完自动恢复实时/回看画面），同时后台任务 `POST /shoot`；成功日志 `[VF] shoot ok`，忙时显示 `BUSY`（琥珀色 1.2 s），失败显示 `SHOT ERR`（红色 1.5 s）。忙由 `shotInFlight` + 服务端 409 双重保护。
+  - **KEY2（侧键，GPIO12）短按 = 水平仪开/关**（持久化 NVS `fb_level`，默认**关**）。
+- **S3：FilmBox 水平仪移植**（`vf_stream.cpp`）
+  - 移植 `native/src/fb_imu.hpp` 的 3D 重力/陀螺互补滤波（含 3 轴加速度 EMA 回退、陀螺零偏慢跟踪、overhead 70°/65° 滞回、锁定 1.2°/1.8°（roll）、1.5°/2.2°（pitch）滞回、flat_x/flat_y 限幅 ±45°）。
+  - 画面叠加与 FilmBox 同款：Scheme E 开中心宽分划地平线 + 两侧 `+` 参考括号 + 右下角 `R±n P±n` 角度胶囊；|pitch|>70° 自动切 Scheme C 同心圆/十字准星（`X±n Y±n`）；锁定时绿色 `LVL 0.0`。
+  - 屏幕坐标系（S3 自身姿态），居中于 135×240；3×5 微字库放大 2 倍显示。
+  - IMU 轴映射/零偏可串口调：`VF LEVEL AXES +x,+y,+z`（默认，M5Unified 板级坐标：+X 右 / +Y 上 / +Z 出屏）、`VF LEVEL OFFSET <roll> <pitch>`、`VF LEVEL CAL`（以当前姿态为 0，偏移限幅 ±30°），均写 NVS（`fb_axes` / `fb_roll_off` / `fb_pitch_off`）；`VF IMU` 打印原始 accel/gyro 与解算结果便于核对方向。
+- **S3：电量 OSD**：左上角电池图标 + 百分比（2 倍字），>50% 绿 / >20% 琥珀 / 其余红；插 USB 充电时百分比后带 `+`；数据来自 `M5.Power.getBatteryLevel()`，异常时回退到电压线性估算；1 Hz 更新。
+- **M5Unified IMU 单位**：`getAccel` 为 g（实测静止 Z≈0.99），`getGyro` 按 deg/s 转 rad/s。
+
+### 本轮实测
+
+- 串口初始化：`VF STATUS` → `active=0 paired=1 host=192.168.1.6:8765 fps=15 … axes=+x,+y,+z level=0`；进入后 `bat=99%(4096mV+)`（USB 充电中），离电后正常读电压。
+- 串口 `VF SHOT` 触发：S3 `[VF] shoot ok`；CPZ 日志 `[LIVE] shoot requested` → `[CAPTURE] … cyber_….jpg`（8MP HDR，2.2 s 写完）→ `[LIVE] source 239x180`（1.0 s 回看）→ `[LIVE] source 226x170`；LIVE 全程 14.98–15.19 fps，无断线。
+- 连按两次 `VF SHOT`（间隔 0.9 s）：第 1 次 200，第 2 次 409 `camera busy`（S3 显示 BUSY）；不会重入第二张。
+- 取景器任务：`fps=14.84–15.00`，`decode_ms≈23.7–27`，`display_ms≈12.9–14.2`，`heap≈191.7 KB`，`psram≈8.07 MB`，任务栈高水位 ≈11 KB。
+- 固件：1,897,733 B（**60.3% / 3 MB**），RAM 21.7%。
+- 生产 FilmBox：`/usr/bin/filmbox` 已更新，sha256 `3f283cca17005b158829219868c8f81f33e71bd33aa5a2a3dd1e93650dbdd08b`；旧版备份 `/usr/bin/filmbox.bak-20261220-0058`。启动后为 25 fps（当前镜头对着暗处，自动曝光把帧率降到 12.5 fps 属相机 AE 行为，不是 LIVE 代码路径）。
+
+### 使用说明（更新）
+
+1. CPZ：FilmBox 主界面按 `W` 进 Wi-Fi Share，再按 `L` 进 LIVE。
+2. S3：空闲长按摇杆 0.6 s 进取景器；**KEY1 短按拍照（黑一下 + 拍完显示约 1 s 回看，跟随 FilmBox `quick_review` 设置）**；**KEY2 短按开关水平仪**；**长按摇杆 0.6 s 退回 Sidekick**。
+3. 水平仪方向不对时（S3 拿法/贴装方向不同）：串口发 `VF LEVEL AXES <映射>`（如 `-y,+x,+z`），或 `VF LEVEL OFFSET <roll> <pitch>` 调零；`VF IMU` 可看当前读数。进入 vf 前先在空闲状态发 `VF LEVEL ON/OFF` 只调开关。
+4. 默认：水平仪关、电量显示常开、fps=15、共享 token 沿用 `~/.config/filmbox/share_token`。
+
 ## 未完成 / 建议下一步
 
-- Phase 2 项均未做：远程快门 `POST /shoot`、mDNS 发现、vF 期间 OTA `ArduinoOTA.handle()`（当前 vf 模式下 OTA 端口不监听，升级需 `KEY1` 退出取景器后 OTA 或 USB 重刷）、IMU 自动旋转、电量 OSD。
-- 取景器期间 CPZ 进入拍照（`6`/`ENTER`/`SPACE`）时流会续发最后一帧，恢复约 1–3 s 后更新；若需要可加 OSD 提示。
+- Phase 2 剩余：mDNS 发现、vf 期间 OTA（当前 vf 下 OTA 端口不监听，升级需先长按摇杆退出）、IMU 自动旋转（用 IMU 自动切换画面方向——当前不做，用水平仪替代）。
+- 可选优化：
+  - 解码与 SPI 推屏重叠（`pushImageDMA` + 双缓冲）可把单帧 CPU 占用从 ~37 ms 再降，或换 `esp_jpeg` 提速；
+  - 电量低于阈值时自动降亮度/降 fps 或提示充电；
+  - 拍照期间在 S3 角落显示 `SAVING…` 倒计时（现在只是黑一下然后最后一帧定格约 2 s，再出现回看）；
+  - 水平仪用 S3 6 轴融合在快速转动时仍略有延迟，可按需调 beta/偏置参数。
 - Sidekick 仓库中 `funasr/test_external_isolation.py`、`funasr/test_hotword_context.py` 为既有未提交改动，本次未触碰、未提交。

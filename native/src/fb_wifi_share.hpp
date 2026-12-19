@@ -48,6 +48,8 @@ public:
     void enable_live();
     int viewers() const noexcept { return viewers_.load(); }
     void publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr);
+    void set_shutter_ready(bool ready) noexcept { shutter_ready_ = ready; }
+    bool consume_shoot_request() noexcept { return shoot_requested_.exchange(false); }
 
 private:
     struct Frame {
@@ -66,6 +68,8 @@ private:
     std::shared_ptr<const Frame> latest_;
     std::atomic<int> viewers_{0};
     std::atomic<bool> live_{false};
+    std::atomic<bool> shutter_ready_{false};
+    std::atomic<bool> shoot_requested_{false};
     void dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void serve_loop();

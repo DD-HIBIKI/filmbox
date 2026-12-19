@@ -814,6 +814,8 @@ int main(int argc, char **argv) {
                 fb::draw_roll_rewind_ceremony(canvas, settings, ui, roll_rewind_finished_num, disp_exp, prog);
             } else if (quick_review_active && !review_rgb.empty()) {
                 fb::draw_quick_review(canvas, settings, ui, review_rgb.data(), review_w, review_h, review_badge);
+                if (overlay == Overlay::LiveView && wifi_server)
+                    wifi_server->publish(review_rgb.data(), review_w, review_h, false);
             } else if (video_rec.active() && !video_preview_rgb.empty()) {
                 fb::draw_live_ui(canvas, settings, ui, video_preview_rgb.data(), canvas.w, canvas.h, false);
             } else if (has_drawn_frame && !frame.pixels.empty()) {
@@ -2204,6 +2206,18 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (g_quit) break;
+            }
+
+            // Remote shutter from the StickS3 viewfinder (POST /shoot).
+            if (overlay == Overlay::LiveView && wifi_server) {
+                const bool ready = !ui.busy && !video_rec.active() && !timelapse.active();
+                wifi_server->set_shutter_ready(ready);
+                if (ready && wifi_server->consume_shoot_request()) {
+                    wifi_server->set_shutter_ready(false);
+                    do_capture_photo();
+                }
+            } else if (wifi_server) {
+                wifi_server->set_shutter_ready(false);
             }
 
             // Paused-camera overlays: Gallery or Wi-Fi QR Share
