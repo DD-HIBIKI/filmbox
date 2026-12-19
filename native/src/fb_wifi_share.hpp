@@ -4,6 +4,7 @@
 
 #include "fb_canvas.hpp"
 #include "fb_qr.hpp"
+#include "fb_live.hpp"
 
 #include <atomic>
 #include <array>
@@ -48,8 +49,10 @@ public:
     void enable_live();
     int viewers() const noexcept { return viewers_.load(); }
     void publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr);
-    void set_shutter_ready(bool ready) noexcept { shutter_ready_ = ready; }
-    bool consume_shoot_request() noexcept { return shoot_requested_.exchange(false); }
+    bool capture_requested() const noexcept { return shutter_.requested(); }
+    bool begin_capture(bool remote) noexcept { return shutter_.begin(remote); }
+    void finish_capture() noexcept { shutter_.finish(); }
+    void refresh_network();
 
 private:
     struct Frame {
@@ -68,8 +71,8 @@ private:
     std::shared_ptr<const Frame> latest_;
     std::atomic<int> viewers_{0};
     std::atomic<bool> live_{false};
-    std::atomic<bool> shutter_ready_{false};
-    std::atomic<bool> shoot_requested_{false};
+    LiveShutter shutter_;
+    std::string live_token_;  // immutable until both server threads have joined
     void dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void start_mdns();

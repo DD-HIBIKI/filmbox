@@ -239,22 +239,22 @@ std::string content_type_for(const std::filesystem::path &p) {
 
 bool send_all(int fd, const void *data, size_t len, int flags = 0,
               const std::atomic<bool> *alive = nullptr) noexcept {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(1500);
     const auto *p = static_cast<const uint8_t *>(data);
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL | flags);
+        if (alive && (!alive->load() || steady_clock::now() >= deadline)) return false;
+        ssize_t n = ::send(fd, p + sent, len - sent,
+                           MSG_NOSIGNAL | flags | (alive ? MSG_DONTWAIT : 0));
         if (n > 0) {
             sent += static_cast<size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
-        // A live viewer slower than the encoder fills the socket send buffer;
-        // wait for it to drain instead of tearing the stream down every few
-        // seconds. Stop promptly if the server is shutting down.
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && alive) {
-            if (!alive->load()) return false;
             pollfd out{fd, POLLOUT | POLLRDHUP, 0};
-            const int r = ::poll(&out, 1, 200);
+            const int r = ::poll(&out, 1, 100);
             if (r < 0 && errno != EINTR) return false;
             if (r > 0 && (out.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL))) return false;
             continue;
@@ -527,7 +527,7 @@ void WifiShareServer::start_mdns() {
     const size_t colon = host_port_.rfind(':');
     mdns_ip_ = (colon == std::string::npos) ? host_port_ : host_port_.substr(0, colon);
     in_addr lan{};
-    if (inet_pton(AF_INET, mdns_ip_.c_str(), &lan) != 1) {
+    if (mdns_ip_ == "127.0.0.1" || inet_pton(AF_INET, mdns_ip_.c_str(), &lan) != 1) {
         log_event("MDNS", "no IPv4; discovery disabled");
         return;
     }
@@ -607,7 +607,9 @@ void WifiShareServer::mdns_loop() {
         put_txt(rd, "path=/live.mjpg");
         put_txt(rd, "fit=135x240");
         put_txt(rd, live_now ? "live=1" : "live=0");
-        if (live_now && !token_.empty()) put_txt(rd, "key=" + token_);
+        // Never advertise the persistent gallery credential.
+        put_txt(rd, "vf=2");
+        if (live_now) put_txt(rd, "key=" + live_token_);
         put16(r, static_cast<uint16_t>(rd.size()));
         r.insert(r.end(), rd.begin(), rd.end());
         // A filmbox.local -> LAN IPv4
@@ -725,6 +727,7 @@ bool WifiShareServer::start(std::string *err_out) {
     }
 
     if (token_.empty()) token_ = share_token();
+    live_token_ = generate_token(24);
     std::string ip = detect_lan_ip();
     host_port_ = ip + ":" + std::to_string(bound_port_);
     url_ = "http://" + host_port_ + "/?key=" + token_;
@@ -750,8 +753,8 @@ void WifiShareServer::stop() noexcept {
     if (thread_.joinable()) thread_.join();
     for (auto &c : clients_) if (c.thread.joinable()) c.thread.join();
     if (live_.exchange(false)) log_event("LIVE", "stopped");
-    shutter_ready_ = false;
-    shoot_requested_ = false;
+    shutter_.finish();
+    live_token_.clear();
     latest_.reset();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -786,6 +789,19 @@ void WifiShareServer::serve_loop() {
         request_fd_ = -1;
         ::close(cfd);
     }
+}
+
+// UI thread only. The HTTP listener binds INADDR_ANY, so only multicast
+// membership and the displayed address need refreshing after Wi-Fi/DHCP changes.
+void WifiShareServer::refresh_network() {
+    const auto ip = detect_lan_ip();
+    const auto address = ip + ":" + std::to_string(bound_port_);
+    if (address == host_port_ && (mdns_running_ || ip == "127.0.0.1")) return;
+    stop_mdns();
+    host_port_ = address;
+    url_ = "http://" + host_port_ + "/?key=" + token_;
+    qr_ = encode_qr_text(url_);
+    start_mdns();
 }
 
 void WifiShareServer::enable_live() {
@@ -854,11 +870,11 @@ static void fit_portrait(std::vector<uint8_t> &dst, const uint8_t *src, int w, i
     dst.assign(135 * 240 * 3, 0);
     for (int y = 0; y < dh; ++y) {
         const int sx = ((rot == 90 ? y : dh - 1 - y) * 2 + 1) * w * 128 / dh - 128;
-        int ix = sx >> 8, ax = sx & 255;
+        int ix = std::max(0, sx) >> 8, ax = std::max(0, sx) & 255;
         if (ix >= w - 1) { ix = w - 2; ax = 255; }
         for (int x = 0; x < dw; ++x) {
             const int sy = ((rot == 90 ? dw - 1 - x : x) * 2 + 1) * h * 128 / dw - 128;
-            int iy = sy >> 8, ay = sy & 255;
+            int iy = std::max(0, sy) >> 8, ay = std::max(0, sy) & 255;
             if (iy >= h - 1) { iy = h - 2; ay = 255; }
             const auto *p = src + (iy * w + ix) * 3;
             auto *out = dst.data() + ((y + (240 - dh) / 2) * 135 + x + (135 - dw) / 2) * 3;
@@ -883,9 +899,7 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
     std::shared_ptr<const Frame> previous;
     std::vector<uint8_t> jpeg, portrait;
     int on = 1, buf = 8192;
-    timeval timeout{1, 0};
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
     while (running_) {
         std::unique_lock lock(mu_);
@@ -925,8 +939,8 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
                 log_event("LIVE", "source " + std::to_string(last_src_w) + "x" + std::to_string(last_src_h));
             }
             auto start = steady_clock::now();
-        // Live frames are 226x170/320x170; quick-review frames are 240x180.
-        const bool fit = rotate != 0 && frame->w >= 2 && frame->h >= 2;
+            // Preview and quick review have different dimensions.
+            const bool fit = rotate != 0 && frame->w >= 2 && frame->h >= 2;
             if (fit) fit_portrait(portrait, frame->bytes.data(), frame->w, frame->h, rotate);
             jpeg = encode_jpeg_memory(fit ? portrait.data() : frame->bytes.data(),
                                       fit ? 135 : frame->w, fit ? 240 : frame->h, 0,
@@ -938,7 +952,8 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
         const std::string prefix = stream ? "--frame\r\n" :
             "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\n" + cookie;
         auto part = prefix + "Content-Type: image/jpeg\r\nContent-Length: " +
-                    std::to_string(jpeg.size()) + "\r\n\r\n";
+                    std::to_string(jpeg.size()) + "\r\nX-FilmBox-State: " +
+                    (shutter_.busy() ? "saving" : "ready") + "\r\n\r\n";
         if (!send_all(fd, part.data(), part.size(), MSG_MORE, &running_) ||
             !send_all(fd, jpeg.data(), jpeg.size(), stream ? MSG_MORE : 0, &running_) ||
             !stream || !send_all(fd, "\r\n", 2, 0, &running_)) {
@@ -1002,7 +1017,9 @@ void WifiShareServer::handle_client(int client_fd) {
 
     const std::string q_key = extract_query_param(query_part, "key");
     const std::string c_key = extract_cookie(headers, "fb_key");
-    if (!token_valid(q_key) && !token_valid(c_key)) {
+    const bool live_route = path_part == "/live.jpg" || path_part == "/live.mjpg" || path_part == "/shoot";
+    const bool session = live_route && live_.load() && !live_token_.empty() && ct_equal(q_key, live_token_);
+    if (!session && !token_valid(q_key) && !token_valid(c_key)) {
         send_simple_response(client_fd, "403 Forbidden", "text/plain; charset=utf-8",
                              "403 Forbidden — scan the QR code on Cardputer Zero to access FilmBox Gallery.\n");
         return;
@@ -1032,8 +1049,7 @@ void WifiShareServer::handle_client(int client_fd) {
         return;
     }
 
-    // POST /shoot — remote shutter from the StickS3 viewfinder. Thin atomic flag:
-    // the UI loop consumes it and runs the normal still-capture ritual.
+    // Reserve the shutter before acknowledging, including between UI ticks.
     if (path_part == "/shoot") {
         if (method != "POST") {
             send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "POST required\n");
@@ -1044,12 +1060,11 @@ void WifiShareServer::handle_client(int client_fd) {
                                  R"({"ok":false,"error":"live view not active"})");
             return;
         }
-        if (!shutter_ready_.load()) {
+        if (!shutter_.request()) {
             send_simple_response(client_fd, "409 Conflict", "application/json",
                                  R"({"ok":false,"error":"camera busy"})");
             return;
         }
-        shoot_requested_ = true;
         log_event("LIVE", "shoot requested");
         send_simple_response(client_fd, "200 OK", "application/json", R"({"ok":true})");
         return;
@@ -1511,7 +1526,7 @@ void WifiShareServer::draw_overlay(Canvas &c, bool offer_live) const {
     if (host_port_.starts_with("127.0.0.1:")) {
         c.text(8, 36, "NO WI-FI CONNECTION", palette::kMagenta);
         c.text(8, 56, "CONNECT TO WI-FI THEN PRESS W", palette::kPaper);
-        c.text(8, 76, url_.substr(0, 44), palette::kMuted);
+        if (offer_live) c.text(8, 76, "L: LIVE VIEW", palette::kMint);
         return;
     }
 

@@ -937,7 +937,12 @@ int main(int argc, char **argv) {
         };
 
         // ----- Photo Capture (with Full 5-Piece Fujifilm X100 Film Ritual) -----
-        auto do_capture_photo = [&]() {
+        auto do_capture_photo = [&](bool remote = false) {
+            const bool live = overlay == Overlay::LiveView && wifi_server;
+            if (live && !wifi_server->begin_capture(remote)) {
+                if (!remote) set_status("CAMERA BUSY", 1, false);
+                return;
+            }
             const auto &preset = settings.res_preset();
             const bool is_8mp = (preset.w == fb::kSensorW && preset.h == fb::kSensorH);
             const auto lut_path = find_lut_path(settings.filter);
@@ -1384,6 +1389,7 @@ int main(int argc, char **argv) {
                 }
             }
             ui.busy = false;
+            if (live) wifi_server->finish_capture();
             sync_imu_active();
             fb::reclaim_heap();
             if (display && has_drawn_frame) draw_current_frame();
@@ -2140,6 +2146,7 @@ int main(int argc, char **argv) {
             }
         };
 
+        auto next_network_check = steady_clock::now();
         // 4. Main viewfinder / recording / gallery loop.
         while (!g_quit) {
             sound_engine.reap();
@@ -2210,16 +2217,13 @@ int main(int argc, char **argv) {
                 if (g_quit) break;
             }
 
-            // Remote shutter from the StickS3 viewfinder (POST /shoot).
-            if (overlay == Overlay::LiveView && wifi_server) {
-                const bool ready = !ui.busy && !video_rec.active() && !timelapse.active();
-                wifi_server->set_shutter_ready(ready);
-                if (ready && wifi_server->consume_shoot_request()) {
-                    wifi_server->set_shutter_ready(false);
-                    do_capture_photo();
-                }
-            } else if (wifi_server) {
-                wifi_server->set_shutter_ready(false);
+            if (wifi_server && now_t >= next_network_check) {
+                wifi_server->refresh_network();
+                next_network_check = now_t + seconds(2);
+            }
+            if (overlay == Overlay::LiveView && wifi_server && !ui.busy &&
+                !video_rec.active() && !timelapse.active() && wifi_server->capture_requested()) {
+                do_capture_photo(/*remote=*/true);
             }
 
             // Paused-camera overlays: Gallery or Wi-Fi QR Share

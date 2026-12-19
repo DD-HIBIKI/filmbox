@@ -77,6 +77,16 @@ Press **`H`** anytime (or open **`S` Settings → `KEY SHORTCUTS`**) to browse t
 
 ---
 
+## StickS3 wireless viewfinder
+
+Update both FilmBox and the Sidekick firmware. Connect both devices to the same trusted LAN. Either device can start first.
+
+1. In FilmBox photo mode, press `W` then `L` to start LIVE.
+2. While Sidekick is idle, hold the joystick for 0.6 seconds. Discovery and reconnection are automatic. No QR scan, IP or key entry is needed.
+3. Press the front button to shoot or the side button to toggle the level. Hold the joystick again to return to Sidekick. Press `L` or `W` on the camera to stop LIVE.
+
+Allow mDNS and peer traffic for first discovery and address changes. StickS3 remembers the last working address and obtains a temporary key for each session. **Other devices that can discover LIVE on this LAN can also view and trigger the shutter.** The key expires when LIVE closes and grants no gallery or LUT management access.
+
 ## Installation
 
 ### Option 1 — Install `.deb` Package (Recommended)

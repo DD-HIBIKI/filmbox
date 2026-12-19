@@ -61,6 +61,9 @@ if(NOT FB_HOST_TESTS_ONLY)
     Threads::Threads
   )
   target_compile_options(filmbox-native PRIVATE ${FB_OPT2_FLAGS} ${FB_WARN_FLAGS})
+  # Explicit target only. Never start a LAN listener during ordinary ctest.
+  add_executable(live_fixture EXCLUDE_FROM_ALL tests/live_fixture.cpp src/fb_wifi_share.cpp src/fb_gallery.cpp)
+  target_link_libraries(live_fixture PRIVATE fb_core fb_lut fb_jpeg PkgConfig::TURBOJPEG Threads::Threads)
 endif()
 
 enable_testing()

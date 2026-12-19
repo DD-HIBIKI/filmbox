@@ -47,9 +47,11 @@ def check(binary, home, wide):
             assert stream.readline() == b"--frame\r\n"
             assert stream.readline().strip() == b"Content-Type: image/jpeg"
             length = int(stream.readline().split(b":")[1])
+            assert stream.readline().strip() in (b"X-FilmBox-State: ready", b"X-FilmBox-State: saving")
             assert stream.readline() == b"\r\n"
             jpg = stream.read(length)
             assert jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
+            assert stream.readline().strip() in (b"X-FilmBox-State: ready", b"X-FilmBox-State: saving")
             assert stream.readline() == b"\r\n"
             return jpg
 
@@ -82,7 +84,8 @@ def check(binary, home, wide):
                 elapsed = time.monotonic() - start
                 print("150 frames seconds", round(elapsed, 3))
                 assert 9 < elapsed < 11
-                press(7, 0)
+                press(7, .15)
+                request("/shoot", 409, body=b"").read()
                 frames = [frame(stream) for _ in range(120)]
                 assert len(set(frames)) > 5 and frames[-1] != frames[45]
                 print("capture unique frames", len(set(frames)))
