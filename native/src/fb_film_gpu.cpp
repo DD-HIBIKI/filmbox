@@ -80,13 +80,14 @@ void main() {
 }
 )";
 
-// Strictly identical to filmbox.py FS (VC4 FP16-safe mod(floor(p), 251.0), normalized grain /255).
+// Sample the same periodic monochrome grain as the CPU in full-image coordinates.
 constexpr const char *kFragmentShader = R"(#version 100
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D tex;
 uniform sampler2D lut;
 uniform sampler2D glow;
+uniform sampler2D grainTex;
 uniform vec2 blockSize;
 uniform vec2 blockOrigin;
 uniform vec2 imgSize;
@@ -95,11 +96,6 @@ uniform float grainAmp;
 uniform float glowMix;
 uniform vec4 colourFix;
 uniform vec2 uvScale;
-
-float hash(vec2 p) {
-    vec2 q = mod(floor(p), 251.0);
-    return fract((q.x * 17.31 + q.y * 43.17) * (q.x * 0.13 + q.y * 0.07 + 1.13));
-}
 
 void main() {
     vec2 uv = vUv * uvScale;
@@ -123,15 +119,10 @@ void main() {
     }
 
     if (grainAmp > 0.0) {
-        vec2 gp = (blockOrigin + vUv * blockSize) * 0.75;
-        vec2 gi = floor(gp);
-        vec2 gf = gp - gi;
-        gf = gf * gf * (3.0 - 2.0 * gf);
-        float n00 = (hash(gi) + hash(gi + vec2(17.0, 31.0))) - 1.0;
-        float n10 = (hash(gi + vec2(1.0, 0.0)) + hash(gi + vec2(18.0, 31.0))) - 1.0;
-        float n01 = (hash(gi + vec2(0.0, 1.0)) + hash(gi + vec2(17.0, 32.0))) - 1.0;
-        float n11 = (hash(gi + vec2(1.0, 1.0)) + hash(gi + vec2(18.0, 32.0))) - 1.0;
-        float n1 = mix(mix(n00, n10, gf.x), mix(n01, n11, gf.x), gf.y) * 1.45;
+        vec2 p = blockOrigin + vUv * blockSize;
+        vec2 q = mod(floor(p), 251.0);
+        float sampleQ7 = texture2D(grainTex, (q + 0.5) / 251.0).r * 255.0 - 127.0;
+        float n1 = sampleQ7 / 127.0;
         float luma = dot(col, vec3(0.299, 0.587, 0.114));
         float toe = 0.18 + 0.82 * smoothstep(0.0, 0.18, luma);
         float hi = clamp(1.35 - luma * 1.45, 0.10, 1.0);
@@ -286,6 +277,7 @@ struct GpuFilmRenderer::Impl {
     GLuint fbo[2]{0, 0};
     GLuint lut_tex = 0;
     GLuint glow_tex = 0;
+    GLuint grain_tex = 0;
     GLuint pbos[2]{0, 0};
     LinearBoSlot src_bo[2]{};
     LinearBoSlot dst_bo[2]{};
@@ -444,6 +436,7 @@ struct GpuFilmRenderer::Impl {
                 if (dst_tex[0] || dst_tex[1]) { glDeleteTextures(2, dst_tex); dst_tex[0] = dst_tex[1] = 0; }
                 if (lut_tex) { glDeleteTextures(1, &lut_tex); lut_tex = 0; }
                 if (glow_tex) { glDeleteTextures(1, &glow_tex); glow_tex = 0; }
+                if (grain_tex) { glDeleteTextures(1, &grain_tex); grain_tex = 0; }
                 if (prog) { glDeleteProgram(prog); prog = 0; }
                 eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             }
@@ -743,6 +736,27 @@ bool GpuFilmRenderer::init(const GpuFilmOptions &opts, std::string *err_out) {
         glUniform1i(impl_->u_tex, 0);
         glUniform1i(impl_->u_lut, 1);
         glUniform1i(impl_->u_glow, 2);
+        glUniform1i(glGetUniformLocation(impl_->prog, "grainTex"), 3);
+
+        // GLES2 NPOT textures require clamp-to-edge. Wrap explicitly in the
+        // shader and sample texel centers so grain stays aligned across tiles.
+        static_assert(kGrainPeriod == 251, "Keep the GLSL grain period in sync");
+        const auto &noise = grain_noise_table();
+        std::vector<uint8_t> encoded(noise.size());
+        for (size_t i = 0; i < noise.size(); ++i) {
+            encoded[i] = static_cast<uint8_t>(noise[i] + 127);
+        }
+        glActiveTexture(GL_TEXTURE3);
+        glGenTextures(1, &impl_->grain_tex);
+        glBindTexture(GL_TEXTURE_2D, impl_->grain_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, kGrainPeriod, kGrainPeriod,
+                     0, GL_LUMINANCE, GL_UNSIGNED_BYTE, encoded.data());
+        glActiveTexture(GL_TEXTURE0);
 
         impl_->initialized = true;
         return true;

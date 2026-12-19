@@ -371,6 +371,9 @@ static void test_hdr_handheld_shift_guided_edge_and_stamp_suppress() {
     const uint8_t d_hi = lin_to_isp_u8(isp_lin[185] * 0.25f);
     const uint8_t d_lo = lin_to_isp_u8(isp_lin[75] * 0.25f);
     auto scene_dark_at = [&](int gx, int gy) -> uint8_t {
+        // A thin grille is visible only in the aligned -2 EV frame. The lamp
+        // is uniformly clipped in both the SDR and the 0 EV reference.
+        if (gx == 45 && gy >= 15 && gy <= 33) return 158u;
         if (gx >= 36 && gx <= 58 && gy >= 8 && gy <= 40) return d_lamp;
         if (gx >= 24 && gx <= 35 && gy >= 8 && gy <= 40) return d_blk;
         const bool chk = (((gx / 6) + (gy / 6)) & 1) != 0;
@@ -392,6 +395,14 @@ static void test_hdr_handheld_shift_guided_edge_and_stamp_suppress() {
     }
 
     fb::RgbImage raw0_small = fb::downsample_rgb_box(sdr, GW, GH, 1);
+
+    // Simulate grading a bright patch below the SDR dark guard. The aligned
+    // dark frame still has detail here and must not override the final grade.
+    for (uint32_t y = 20u * 4; y < 28u * 4; ++y) {
+        for (uint32_t x = 50u * 4; x < 55u * 4; ++x) {
+            std::fill_n(sdr.pixels.data() + (y * W + x) * 3u, 3, 78u);
+        }
+    }
 
     // Shift dark_small by (dx=+3, dy=-2): feature at raw0(gx, gy) appears at dark(gx+3, gy-2)
     constexpr int kDx = 3;
@@ -418,11 +429,16 @@ static void test_hdr_handheld_shift_guided_edge_and_stamp_suppress() {
     assert(!gm.gray.empty());
     assert(gm.max_stops >= 0.8f && gm.max_stops <= 1.65f);
 
-    // Interior of clipped lamp has strong gain
-    assert(gm.gray[static_cast<size_t>(24) * GW + 46u] > 200u);
+    // Recover the grille at its 0 EV position with bright pixels on both sides.
+    for (size_t y = 19; y <= 29; ++y) {
+        assert(gm.gray[y * GW + 45u] < 50u);
+        assert(gm.gray[y * GW + 44u] > 200u);
+        assert(gm.gray[y * GW + 46u] > 200u);
+    }
     // Black doorframe RIGHT NEXT to the lamp (x=35 vs x=36!) MUST stay strictly 0 (zero halo bleed!)
     assert(gm.gray[static_cast<size_t>(24) * GW + 35u] == 0u);
     assert(gm.gray[static_cast<size_t>(24) * GW + 30u] == 0u);
+    assert(gm.gray[static_cast<size_t>(24) * GW + 52u] == 0u);
 
     // Stamp Quartz Date on bottom-right and verify suppress_gain_map_rect zeroes out gain under it
     // Put clipped lamp pixels under bottom-right corner first so gain is non-zero before suppression
@@ -543,7 +559,7 @@ static void test_date_stamp_no_bloom_and_roi_adapt() {
 }
 
 static void test_fast_guided_filter_large_820x616() {
-    // Exercise the 2x-subsampled Fast Guided Filter path (w >= 400, h >= 300, r = 3)
+    // Check both the full-scale bracket filter and the subsampled path.
     const uint32_t W = 820u, H = 616u;
     const size_t N = static_cast<size_t>(W) * H;
     std::vector<float> guide(N, 0.08f);
@@ -554,13 +570,17 @@ static void test_fast_guided_filter_large_820x616() {
             src[static_cast<size_t>(y) * W + x] = 1.50f;
         }
     }
-    auto out = fb::hdr_detail::guided_filter_gray(guide, src, W, H, 3, 0.003f);
-    assert(out.size() == N);
-    // Deep inside bright region preserves ~1.50 stops
-    assert(std::abs(out[static_cast<size_t>(300) * W + 580u] - 1.50f) < 0.02f);
-    // Immediately on dark side of edge (x = 409 next to x = 410) stays near 0 (razor sharp!)
-    assert(out[static_cast<size_t>(300) * W + 409u] < 0.05f);
-    assert(out[static_cast<size_t>(300) * W + 405u] < 0.01f);
+    for (int radius : {2, 3, 6}) {
+        auto out = fb::hdr_detail::guided_filter_gray(guide, src, W, H, radius, radius == 2 ? 0.001f : 0.003f);
+        assert(out.size() == N);
+        assert(std::abs(out[300u * W + 580u] - 1.50f) < 0.02f);
+        // At radius 6 the bilinear upsample mixes coefficients across the
+        // boundary. Limit the adjacent pixel to 5% of the 1.5-stop step.
+        const float edge_limit = radius == 6 ? 0.05f * 1.50f : 0.05f;
+        assert(out[300u * W + 409u] < edge_limit);
+        assert(out[300u * W + 410u] > 1.50f - edge_limit);
+        assert(out[300u * W + 405u] < 0.01f);
+    }
 }
 
 int main() {

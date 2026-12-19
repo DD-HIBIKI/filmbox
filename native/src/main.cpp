@@ -1034,6 +1034,9 @@ int main(int argc, char **argv) {
                 review_rgb.clear();
                 review_w = 0;
                 review_h = 0;
+                uint32_t saved_w = 0, saved_h = 0;
+                fb::log_event("CAPTURE_START", "path=" + dest.string() + " " +
+                              fb::proc_mem_str() + " | " + fb::mem_snapshot());
 
                 auto cap = camera.capture_still(
                     preset.w, preset.h, settings.zoom, opt.ae_budget_ms,
@@ -1207,6 +1210,16 @@ int main(int argc, char **argv) {
                             jpg_res = fb::save_jpeg_atomic(img, dest, 93);
                         }
                         file_on_disk_ms = ms_since(t_shutter);
+                        // Review has its own thumbnail. Drop the 8MP RGB buffer
+                        // before libcamera allocates preview buffers again.
+                        saved_w = img.w;
+                        saved_h = img.h;
+                        img = {};
+                        std::vector<uint8_t>().swap(gm_res.gray);
+                        fb::reclaim_heap();
+                        fb::log_event("CAPTURE_SAVED", "path=" + dest.string() +
+                                      " file_ms=" + std::to_string(static_cast<int>(file_on_disk_ms)) +
+                                      " next=resume_preview " + fb::proc_mem_str() + " | " + fb::mem_snapshot());
                     },
                     /*capture_hdr_bracket=*/settings.ultra_hdr);
 
@@ -1244,7 +1257,7 @@ int main(int argc, char **argv) {
                     << " date=" << (settings.date_stamp ? "on" : "off")
                     << " date_hdr=" << (settings.date_stamp_hdr_glow ? "on" : "off")
                     << " roll=" << settings.roll_number << ":" << settings.roll_exp << "/36"
-                    << " size=" << cap.image.w << "x" << cap.image.h
+                    << " size=" << saved_w << "x" << saved_h
                     << " raw=" << cap.raw_w << "x" << cap.raw_h
                     << " bytes=" << jpg_res.bytes
                     << " stop_ms=" << std::fixed << std::setprecision(1) << cap.stop_preview_ms

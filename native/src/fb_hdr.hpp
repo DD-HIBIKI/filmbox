@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fb {
@@ -171,8 +172,7 @@ inline std::vector<float> downsample_gray_f32(const std::vector<float> &src,
 }
 
 // Edge-preserving O(N) Fast Guided Filter (He & Sun 2015):
-// Computes linear coefficients (mean_a, mean_b) at 1/2-scale on large images (w>=400) for ~10x speedup,
-// then bilinearly upsamples and applies to FULL-RESOLUTION `guide_I` so edges stay 100% razor sharp!
+// Only large-radius filters on large images subsample the coefficients.
 inline std::vector<float> guided_filter_gray(const std::vector<float> &guide_I,
                                              const std::vector<float> &src_p,
                                              uint32_t w,
@@ -220,18 +220,21 @@ inline std::vector<float> guided_filter_gray(const std::vector<float> &guide_I,
         b[i] = mean_p[i] - ai * mean_I[i];
     }
 
-    std::vector<float> mean_a(stotal), mean_b(stotal);
+    // Reuse the input means and write the full-scale result in place. At
+    // 820x616 this avoids three additional float maps (~5.8 MiB).
+    auto mean_a = std::move(mean_I);
+    auto mean_b = std::move(mean_p);
     box_filter_f32(a, tmp, mean_a, sw, sh, r_eff);
     box_filter_f32(b, tmp, mean_b, sw, sh, r_eff);
 
-    std::vector<float> out(total);
     if (!use_sub) {
         for (size_t i = 0; i < total; ++i) {
-            out[i] = mean_a[i] * guide_I[i] + mean_b[i];
+            mean_a[i] = mean_a[i] * guide_I[i] + mean_b[i];
         }
-        return out;
+        return mean_a;
     }
 
+    std::vector<float> out(total);
     // Precompute horizontal bilinear upsample coordinates once (~10 KB in L1)
     std::vector<uint32_t> ux0(w), ux1(w);
     std::vector<float> uwx(w);
@@ -887,14 +890,13 @@ inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
     const bool has_raw0 = (!raw0_small.empty() && raw0_small.w == gw && raw0_small.h == gh);
     const RgbImage &ref_small = has_raw0 ? raw0_small : sdr_small;
 
-    // Normalized [0..1] sRGB luminance of FINAL graded SDR for edge-preserving Guided Filter
-    std::vector<float> guide_I(total);
-    std::vector<float> raw0_gray(total);
+    // Keep the graded SDR luma separate for the dark guard. Reuse the filter
+    // guide's storage for 0 EV alignment first, avoiding an extra full map.
+    std::vector<float> sdr_luma(total);
+    std::vector<float> guide(has_bracket ? total : 0u);
     for (size_t i = 0; i < total; ++i) {
         const uint8_t *sp = sdr_small.pixels.data() + i * 3u;
-        guide_I[i] = (0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2]) * (1.0f / 255.0f);
-        const uint8_t *rp = ref_small.pixels.data() + i * 3u;
-        raw0_gray[i] = 0.299f * rp[0] + 0.587f * rp[1] + 0.114f * rp[2];
+        sdr_luma[i] = (0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2]) * (1.0f / 255.0f);
     }
 
     const auto &isp_lin = hdr_detail::isp_to_linear_lut();
@@ -912,11 +914,14 @@ inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
         // 2. Coarse-to-fine global translation alignment of handheld -2 EV bracket
         std::vector<float> dark_gray(total);
         for (size_t i = 0; i < total; ++i) {
+            const uint8_t *rp = ref_small.pixels.data() + i * 3u;
+            guide[i] = 0.299f * rp[0] + 0.587f * rp[1] + 0.114f * rp[2];
             const uint8_t *dp = dark_small.pixels.data() + i * 3u;
             dark_gray[i] = 0.299f * dp[0] + 0.587f * dp[1] + 0.114f * dp[2];
         }
         int dx = 0, dy = 0;
-        hdr_detail::estimate_bracket_shift(raw0_gray, dark_gray, gw, gh, dx, dy);
+        hdr_detail::estimate_bracket_shift(guide, dark_gray, gw, gh, dx, dy);
+        guide = sdr_luma;
         res.shift_x = dx;
         res.shift_y = dy;
 
@@ -977,6 +982,10 @@ inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
                     const float dlg = eval_lin[dp[1]];
                     const float dlb = eval_lin[dp[2]];
                     const float y_dk = 0.2126f * dlr + 0.7152f * dlg + 0.0722f * dlb;
+                    // Flat clipped SDR gives the guided filter no interior edges.
+                    // Extend its range with aligned linear dark-frame detail only
+                    // near clipping, keeping the SDR contours at the boundaries.
+                    guide[idx] += 0.5f * w_hi * y_dk;
                     const float max_dk = std::max({dlr, dlg, dlb});
                     const float y_hdr = std::max(y_r0, std::max(y_dk, max_dk * 0.85f) * static_cast<float>(eff_ratio));
                     const float raw_stops = std::log2((y_hdr + hdr_detail::kHdrOffset) / (y_r0 + hdr_detail::kHdrOffset));
@@ -1012,15 +1021,16 @@ inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
         }
     }
 
-    // 5. Edge-preserving Fast Guided Filter guided by final SDR luminance (stops halos dead at dark edges!)
-    const int gf_r = (gw >= 400u) ? 3 : 1;
-    std::vector<float> filtered = hdr_detail::guided_filter_gray(guide_I, log2_gain, gw, gh, gf_r, 0.003f);
+    // 5. Preserve fine bracket texture. Single-shot uses the original SDR-only filter.
+    const int gf_r = (gw >= 400u) ? (has_bracket ? 2 : 3) : 1;
+    std::vector<float> filtered = hdr_detail::guided_filter_gray(
+        has_bracket ? guide : sdr_luma, log2_gain, gw, gh, gf_r, has_bracket ? 0.001f : 0.003f);
 
     // Clamp & dark-area guard (final SDR luma < 0.35 sRGB = 89/255 strictly stays 0.0 stops!)
     std::vector<float> pos_vals;
     pos_vals.reserve(total / 8u);
     for (size_t i = 0; i < total; ++i) {
-        const float dark_guard = hdr_detail::smoothstep(0.35f, 0.72f, guide_I[i]);
+        const float dark_guard = hdr_detail::smoothstep(0.35f, 0.72f, sdr_luma[i]);
         const float v = std::clamp(filtered[i], 0.0f, kCapStops) * dark_guard;
         filtered[i] = v;
         if (v > 0.05f) pos_vals.push_back(v);

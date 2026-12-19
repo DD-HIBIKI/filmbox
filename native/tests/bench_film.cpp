@@ -35,6 +35,51 @@ static void compare_images(const char *tag, const fb::RgbImage &a, const fb::Rgb
     std::printf("PARITY %s mae=%.3f max_diff=%d over4=%.3f%%\n", tag, mae, mx, pct_over4);
 }
 
+// A flat midtone isolates grain from scene contrast and LUT interpolation.
+// Cross several 251-pixel periods and both full and partial 512-pixel tiles.
+static bool check_grain(const fb::CubeLut &lut) {
+    fb::GpuFilmRenderer gpu;
+    fb::GpuFilmOptions opts;
+    opts.zero_copy_src = true;
+    std::string err;
+    if (!gpu.init(opts, &err)) {
+        std::cerr << "GPU init failed: " << err << "\n";
+        return false;
+    }
+    fb::RgbImage cpu;
+    cpu.w = 1031;
+    cpu.h = 777;
+    const size_t count = static_cast<size_t>(cpu.w) * cpu.h;
+    cpu.pixels.assign(count * 3u, 98u);
+    auto device = cpu;
+    fb::render_film_cpu(cpu, lut, 2, false);
+    gpu.render(device, lut, 2, false);
+
+    double sx = 0, sy = 0, xx = 0, yy = 0, xy = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const double x = cpu.pixels[3 * i + 1];
+        const double y = device.pixels[3 * i + 1];
+        sx += x;
+        sy += y;
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+    }
+    const double n = static_cast<double>(count);
+    xx -= sx * sx / n;
+    yy -= sy * sy / n;
+    if (xx <= 0 || yy <= 0) {
+        std::cerr << "No measurable grain on midtone patch\n";
+        return false;
+    }
+    const double corr = (xy - sx * sy / n) / std::sqrt(xx * yy);
+    const double ratio = std::sqrt(yy / xx);
+    std::printf("GRAIN backend=%s correlation=%.4f gpu_cpu_std_ratio=%.4f\n",
+                gpu.active_read_backend(), corr, ratio);
+    // Allow 8-bit rounding differences while rejecting unrelated grain patterns.
+    return corr > 0.90 && std::abs(ratio - 1.0) < 0.10;
+}
+
 int main(int argc, char **argv) {
     std::string cube_path = (argc > 1) ? argv[1] : "/usr/share/filmbox/luts/fuji_classic_chrome.cube";
     if (!std::filesystem::is_regular_file(cube_path)) {
@@ -44,6 +89,9 @@ int main(int argc, char **argv) {
 
     auto lut = fb::load_cube_lut(cube_path);
     std::printf("LUT %s size=%d^3 mono=%d\n", cube_path.c_str(), lut.size, lut.is_monochrome ? 1 : 0);
+    if (argc > 2 && std::string(argv[2]) == "--check-grain") {
+        return check_grain(lut) ? 0 : 1;
+    }
 
     fb::RgbImage base;
     base.w = fb::kSensorW;
