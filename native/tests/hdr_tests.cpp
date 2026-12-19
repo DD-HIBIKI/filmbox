@@ -91,6 +91,16 @@ static void test_gain_map_bracket_and_fallback() {
     assert(gm_fb.w == 32u && gm_fb.h == 24u);
     assert(gm_fb.gray[static_cast<size_t>(12) * 32u + 4u] == 0u);
     assert(gm_fb.gray[static_cast<size_t>(12) * 32u + 26u] > 200u);
+
+    // A dark frame with insufficient exposure separation must not dictate
+    // guide dimensions, including when the input sizes differ after zoom.
+    fb::RgbImage mismatched{40u, 30u, std::vector<uint8_t>(40u * 30u * 3u, 220u)};
+    const auto guide = fb::make_hdr_guide(sdr, mismatched, 0.5);
+    assert(guide.w == 32u && guide.h == 24u);
+    auto fallback = fb::compute_hdr_gain_map_from_guide(guide, mismatched, 0.5, {}, false);
+    assert(!fallback.used_bracket && fallback.gray == gm_fb.gray);
+    auto invalid = fb::compute_hdr_gain_map_from_guide(guide, mismatched, 2.0, {}, false);
+    assert(!invalid.used_bracket && invalid.gray == gm_fb.gray);
 }
 
 static void test_iso21496_mpf_xmp_binary_container() {
@@ -440,11 +450,14 @@ static void test_hdr_handheld_shift_guided_edge_and_stamp_suppress() {
     assert(gm.gray[static_cast<size_t>(24) * GW + 30u] == 0u);
     assert(gm.gray[static_cast<size_t>(24) * GW + 52u] == 0u);
 
-    // Stamp Quartz Date on bottom-right and verify suppress_gain_map_rect zeroes out gain under it
-    // Put clipped lamp pixels under bottom-right corner first so gain is non-zero before suppression
+    // The JPEG encoder sees the stamped image, but the gain map must still
+    // match the original unstamped result exactly.
+    const auto guide = fb::make_hdr_guide(sdr, dark_small, 2.0);
     fb::DateStampRect ds_rect{};
     const bool ok = fb::apply_quartz_date_stamp(sdr, "'26 12 19", &ds_rect);
     assert(ok && ds_rect.valid());
+    const auto snapshot = fb::compute_hdr_gain_map_from_guide(guide, dark_small, 2.0, raw0_small, true);
+    assert(snapshot.gray == gm.gray && snapshot.max_stops == gm.max_stops);
     // Fill a fake high gain under the date stamp ROI and verify suppression zeroes it cleanly
     for (size_t i = 0; i < gm.gray.size(); ++i) gm.gray[i] = 220u;
     fb::suppress_gain_map_rect(gm, sdr.w, sdr.h, ds_rect.x0, ds_rect.y0, ds_rect.x1, ds_rect.y1);

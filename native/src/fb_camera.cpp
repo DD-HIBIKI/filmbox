@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -77,8 +78,24 @@ void dma_sync_fd(int fd, uint64_t flags) {
     }
 }
 
-// Copy single-plane RGB/BGR DMA-BUF into tightly packed buffer, stripping row stride padding
-// and optionally reversing pixels for 180-degree software fallback / BGR->RGB swap.
+// Keep all reads within the caller's DMA_BUF_SYNC interval. Workers own
+// disjoint output rows and finish before queueRequest can reuse the buffer.
+template <class Copy>
+void copy_still_bands(uint32_t rows, Copy copy) {
+    if (rows < 256u) {
+        copy(0u, rows);
+        return;
+    }
+    std::array<std::future<void>, 3> workers;
+    const uint32_t band = rows / 4u;
+    for (uint32_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::async(copy, i * band, (i + 1u) * band);
+    }
+    copy(3u * band, rows);
+    for (auto &worker : workers) worker.get();
+}
+
+// Strip row padding and handle the optional 180-degree and BGR fallbacks.
 void copy_packed_rgb(const uint8_t *src,
                      size_t src_len,
                      uint32_t w,
@@ -97,15 +114,18 @@ void copy_packed_rgb(const uint8_t *src,
     dst.resize(row_bytes * h);
 
     if (!swap_rb && !rotate_180) {
-        if (stride == row_bytes) {
-            std::memcpy(dst.data(), src, row_bytes * h);
-        } else {
-            for (uint32_t y = 0; y < h; ++y) {
+        copy_still_bands(h, [&](uint32_t first, uint32_t last) {
+            if (stride == row_bytes) {
+                std::memcpy(dst.data() + first * row_bytes, src + first * row_bytes,
+                            row_bytes * (last - first));
+                return;
+            }
+            for (uint32_t y = first; y < last; ++y) {
                 std::memcpy(dst.data() + static_cast<size_t>(y) * row_bytes,
                             src + static_cast<size_t>(y) * stride,
                             row_bytes);
             }
-        }
+        });
         return;
     }
 
@@ -209,6 +229,10 @@ void copy_packed_yuv420(const std::vector<std::unique_ptr<MmapRegion>> &planes,
     }
 }
 
+void copy_hdr_rows(const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride,
+                   bool swap_rb, bool rotate_180, CropRect crop, RgbImage &dst,
+                   uint32_t first, uint32_t last);
+
 // Direct 1/4-scale RGB888 exact box-average downsample straight from an 8MP DMA-BUF inside the exact
 // `crop` region matching crop_still_rgb(). Allocates only ~1.5 MB (820x616) instead of a second 24.2 MB buffer!
 // IMPORTANT: DMA-BUF mmap on VC4/CMA is uncached ARM memory — each source row MUST be copied forward
@@ -232,7 +256,15 @@ void copy_downsampled_rgb_crop(const uint8_t *src,
     dst.w = gw;
     dst.h = gh;
     dst.pixels.resize(static_cast<size_t>(gw) * gh * 3u);
+    copy_still_bands(gh, [&](uint32_t first, uint32_t last) {
+        copy_hdr_rows(src, w, h, stride, swap_rb, rotate_180, crop, dst, first, last);
+    });
+}
 
+void copy_hdr_rows(const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride,
+                   bool swap_rb, bool rotate_180, CropRect crop, RgbImage &dst,
+                   uint32_t first, uint32_t last) {
+    const uint32_t gw = dst.w, gh = dst.h;
     const uint32_t phys_x0 = rotate_180 ? (w - (crop.x + crop.w)) : crop.x;
     const size_t span_bytes = static_cast<size_t>(crop.w) * 3u;
     std::vector<uint8_t> line_buf(span_bytes);      // ~9.8 KB at 8MP -> stays hot in L1d cache!
@@ -251,7 +283,7 @@ void copy_downsampled_rgb_crop(const uint8_t *src,
         }
     }
 
-    for (uint32_t gy = 0; gy < gh; ++gy) {
+    for (uint32_t gy = first; gy < last; ++gy) {
         const uint32_t cy0 = exact_4x4
                                  ? (crop.y + gy * 4u)
                                  : (crop.y + static_cast<uint32_t>(static_cast<uint64_t>(gy) * crop.h / gh));

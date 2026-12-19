@@ -862,31 +862,40 @@ inline void inject_date_stamp_hdr_glow(GainMapResult &gm,
     gm.mean_gain = gm.gray.empty() ? 0.0f : (static_cast<float>(sum) / static_cast<float>(gm.gray.size()));
 }
 
+// Snapshot the guide before stamping the full-size JPEG. The HDR computation
+// then needs only thumbnails and can run alongside primary JPEG encoding.
+inline RgbImage make_hdr_guide(const RgbImage &sdr_full, const RgbImage &dark_small, double actual_stops) {
+    if (sdr_full.empty()) return {};
+    const bool has_bracket = !dark_small.empty() && actual_stops >= 0.6;
+    const uint32_t gw = has_bracket ? dark_small.w : std::max<uint32_t>(32u, sdr_full.w / 4u);
+    const uint32_t gh = has_bracket ? dark_small.h : std::max<uint32_t>(24u, sdr_full.h / 4u);
+    return downsample_rgb_box(sdr_full, gw, gh, 4);
+}
+
 // Compute an aligned, edge-preserving 1/4-scale grayscale HDR Gain Map from:
-//   - `sdr_full`: final graded SDR image (used ONLY as edge-preserving guide & dark guard)
+//   - `sdr_small`: graded SDR guide before stamping
 //   - `raw0_small`: pre-LUT / pre-halation 1/4-scale 0 EV image (same ISP domain as `dark_small`)
-//   - `dark_small`: optional real physical -2 EV dark bracket frame (cropped to match `sdr_full`)
+//   - `dark_small`: optional aligned-size -2 EV dark bracket frame
 //   - `is_film_lut`: gently caps film headroom (~1.65 stops vs 2.0 stops) for natural analog sheen.
 // Returns an empty Gain Map (`gray.empty()`) when the scene has no genuine HDR highlights (< 0.22 stops)
 // so standard SDR indoor/dark shots stay pure baseline SDR without triggering bogus HDR mode.
-inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
-                                          const RgbImage &dark_small,
-                                          double actual_stops,
-                                          const RgbImage &raw0_small,
-                                          bool is_film_lut = false) {
+inline GainMapResult compute_hdr_gain_map_from_guide(const RgbImage &sdr_small,
+                                                     const RgbImage &dark_small,
+                                                     double actual_stops,
+                                                     const RgbImage &raw0_small,
+                                                     bool is_film_lut) {
     GainMapResult res;
-    if (sdr_full.empty()) return res;
+    if (sdr_small.empty()) return res;
 
-    const bool has_bracket = (!dark_small.empty() && actual_stops >= 0.6);
-    const uint32_t gw = has_bracket ? dark_small.w : std::max<uint32_t>(32u, sdr_full.w / 4u);
-    const uint32_t gh = has_bracket ? dark_small.h : std::max<uint32_t>(24u, sdr_full.h / 4u);
+    const uint32_t gw = sdr_small.w, gh = sdr_small.h;
+    const bool has_bracket = !dark_small.empty() && actual_stops >= 0.6 &&
+                             dark_small.w == gw && dark_small.h == gh;
     const size_t total = static_cast<size_t>(gw) * gh;
     res.w = gw;
     res.h = gh;
     res.used_bracket = has_bracket;
 
-    // 1. Build 1/4-scale final SDR guide image & select pre-LUT raw0 reference (falls back to sdr_small if omitted)
-    const RgbImage sdr_small = downsample_rgb_box(sdr_full, gw, gh, 4);
+    // 1. Select pre-LUT raw0 reference (falls back to sdr_small if omitted)
     const bool has_raw0 = (!raw0_small.empty() && raw0_small.w == gw && raw0_small.h == gh);
     const RgbImage &ref_small = has_raw0 ? raw0_small : sdr_small;
 
@@ -1062,6 +1071,15 @@ inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
     }
     res.mean_gain = total > 0 ? (static_cast<float>(sum) / static_cast<float>(total)) : 0.0f;
     return res;
+}
+
+inline GainMapResult compute_hdr_gain_map(const RgbImage &sdr_full,
+                                          const RgbImage &dark_small,
+                                          double actual_stops,
+                                          const RgbImage &raw0_small,
+                                          bool is_film_lut = false) {
+    return compute_hdr_gain_map_from_guide(make_hdr_guide(sdr_full, dark_small, actual_stops),
+                                           dark_small, actual_stops, raw0_small, is_film_lut);
 }
 
 // Backward-compatible 3-argument overload (used by legacy callers & unit tests without separate raw0_small).

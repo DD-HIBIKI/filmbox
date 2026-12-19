@@ -27,6 +27,7 @@
 
 #include <fcntl.h>
 #include <linux/input.h>
+#include <malloc.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -40,6 +41,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -48,6 +50,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -316,6 +319,12 @@ enum class Overlay {
 }  // namespace
 
 int main(int argc, char **argv) {
+#if defined(__GLIBC__)
+    // Keep multi-megabyte JPEG and HDR buffers out of per-thread arenas.
+    // glibc's adaptive mmap threshold otherwise rises after full-frame frees
+    // and short-lived encoder threads can retain several MiB per shot.
+    ::mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
+#endif
     std::cout.setf(std::ios::unitbuf);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
@@ -976,6 +985,7 @@ int main(int argc, char **argv) {
                 double cf_ms = 0.0;
                 double date_ms = 0.0;
                 double gm_ms = 0.0;
+                bool parallel_jpeg = false;
                 double file_on_disk_ms = 0.0;
                 std::string used_engine = "none";
                 const auto t_shutter = steady_clock::now();
@@ -1086,16 +1096,41 @@ int main(int argc, char **argv) {
                                               ? "skyfix"
                                               : "none";
                         }
+                        const double eff_stops = hdr_b.actual_stops_total >= 0.6
+                                                     ? hdr_b.actual_stops_total : hdr_b.actual_stops;
+                        fb::RgbImage guide;
                         if (settings.ultra_hdr) {
-                            // Compute aligned, edge-preserving ISO 21496-1 Gain Map BEFORE Quartz Date Stamp
-                            const auto t_gm = steady_clock::now();
-                            const double eff_stops = (hdr_b.actual_stops_total >= 0.6)
-                                                         ? hdr_b.actual_stops_total
-                                                         : hdr_b.actual_stops;
-                            gm_res = fb::compute_hdr_gain_map(img, hdr_b.dark_small, eff_stops,
-                                                              raw0_small, lut_path.has_value());
+                            const auto start = steady_clock::now();
+                            guide = fb::make_hdr_guide(img, hdr_b.dark_small, eff_stops);
+                            gm_ms = ms_since(start);
+                        }
+                        fb::DateStampRect ds_rect{};
+                        if (settings.date_stamp) {
+                            const auto start = steady_clock::now();
+                            fb::apply_quartz_date_stamp(img, {}, &ds_rect);
+                            date_ms = ms_since(start);
+                        }
+
+                        // The stamped RGB buffer is read-only until get(). The HDR
+                        // path uses only pre-stamp thumbnails. Defer compression on
+                        // low memory to avoid overlapping JPEG and filter scratch.
+                        std::future<std::pair<std::vector<uint8_t>, double>> primary;
+                        if (settings.ultra_hdr) {
+                            const auto policy = fb::read_meminfo().avail_mb >= 80
+                                ? std::launch::async | std::launch::deferred : std::launch::deferred;
+                            primary = std::async(policy, [&img] {
+                                const auto start = steady_clock::now();
+                                auto bytes = fb::encode_jpeg_memory(img.pixels.data(), img.w, img.h,
+                                                                    img.w * 3u, fb::PixelOrder::RGB, 93);
+                                return std::make_pair(std::move(bytes), ms_since(start));
+                            });
+                            parallel_jpeg = primary.wait_for(milliseconds(0)) != std::future_status::deferred;
+                            const auto start = steady_clock::now();
+                            gm_res = fb::compute_hdr_gain_map_from_guide(guide, hdr_b.dark_small, eff_stops,
+                                                                         raw0_small, lut_path.has_value());
                             raw0_small = {};
-                            gm_ms = ms_since(t_gm);
+                            guide = {};
+                            gm_ms += ms_since(start);
                         }
                         if (do_hdr_dump) {
                             const auto t_meta = steady_clock::now();
@@ -1182,30 +1217,28 @@ int main(int argc, char **argv) {
                                 fb::log_event("HDR_DUMP", std::string("meta write failed: ") + e.what());
                             }
                         }
-                        if (settings.date_stamp) {
+                        if (settings.ultra_hdr && ds_rect.valid()) {
                             const auto t_dt = steady_clock::now();
-                            fb::DateStampRect ds_rect{};
-                            if (fb::apply_quartz_date_stamp(img, {}, &ds_rect) &&
-                                settings.ultra_hdr && ds_rect.valid()) {
-                                if (settings.date_stamp_hdr_glow) {
-                                    fb::inject_date_stamp_hdr_glow(gm_res, img.w, img.h,
-                                                                   ds_rect.core_mask.data(),
-                                                                   ds_rect.mask_x0, ds_rect.mask_y0,
-                                                                   ds_rect.mask_w, ds_rect.mask_h,
-                                                                   ds_rect.bg_luma);
-                                } else if (!gm_res.gray.empty()) {
-                                    fb::suppress_gain_map_rect(gm_res, img.w, img.h,
-                                                               ds_rect.x0, ds_rect.y0, ds_rect.x1, ds_rect.y1);
-                                }
+                            if (settings.date_stamp_hdr_glow) {
+                                fb::inject_date_stamp_hdr_glow(gm_res, img.w, img.h,
+                                                               ds_rect.core_mask.data(),
+                                                               ds_rect.mask_x0, ds_rect.mask_y0,
+                                                               ds_rect.mask_w, ds_rect.mask_h,
+                                                               ds_rect.bg_luma);
+                            } else if (!gm_res.gray.empty()) {
+                                fb::suppress_gain_map_rect(gm_res, img.w, img.h,
+                                                           ds_rect.x0, ds_rect.y0, ds_rect.x1, ds_rect.y1);
                             }
-                            date_ms = ms_since(t_dt);
+                            date_ms += ms_since(t_dt);
                         }
                         if (interactive_ritual) {
                             downsample_still_preview(img, 240u, 180u, review_rgb, review_w, review_h);
                         }
                         dev_stage.store(2, std::memory_order_relaxed);
-                        if (settings.ultra_hdr && !gm_res.gray.empty()) {
-                            jpg_res = fb::save_ultrahdr_jpeg_atomic(img, gm_res, dest, 93, 88);
+                        if (primary.valid()) {
+                            auto [jpeg, encode_ms] = primary.get();
+                            jpg_res = fb::save_ultrahdr_jpeg_atomic(jpeg, gm_res, dest, 88);
+                            jpg_res.encode_ms += encode_ms;
                         } else {
                             jpg_res = fb::save_jpeg_atomic(img, dest, 93);
                         }
@@ -1272,6 +1305,7 @@ int main(int argc, char **argv) {
                     << " cf_ms=" << cf_ms
                     << " date_ms=" << date_ms
                     << " enc_ms=" << jpg_res.encode_ms
+                    << " parallel_jpeg=" << parallel_jpeg
                     << " write_ms=" << jpg_res.write_ms
                     << " file_ms=" << file_on_disk_ms
                     << " resume_ms=" << cap.resume_preview_ms

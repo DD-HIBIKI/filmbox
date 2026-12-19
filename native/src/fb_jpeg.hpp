@@ -54,12 +54,11 @@ inline JpegEncodeResult save_jpeg_atomic(const RgbImage &img,
     return save_jpeg_atomic(img.pixels.data(), img.w, img.h, img.w * 3u, PixelOrder::RGB, path, quality);
 }
 
-// Encode primary SDR RGB888 + grayscale Gain Map into a native ISO 21496-1 + MPF + Ultra HDR JPEG
-// and publish atomically to disk.
-JpegEncodeResult save_ultrahdr_jpeg_atomic(const RgbImage &primary_rgb,
+// Attach the gain map to an already encoded primary, or publish it unchanged
+// for pure SDR scenes. encode_ms covers only the remaining map and assembly.
+JpegEncodeResult save_ultrahdr_jpeg_atomic(const std::vector<uint8_t> &primary_jpg,
                                            const GainMapResult &gain_map,
                                            const std::filesystem::path &path,
-                                           int primary_quality = 93,
                                            int gainmap_quality = 88);
 
 }  // namespace fb

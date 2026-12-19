@@ -160,21 +160,23 @@ JpegEncodeResult save_jpeg_atomic(const uint8_t *pixels,
     return res;
 }
 
-JpegEncodeResult save_ultrahdr_jpeg_atomic(const RgbImage &primary_rgb,
+JpegEncodeResult save_ultrahdr_jpeg_atomic(const std::vector<uint8_t> &primary_jpg,
                                            const GainMapResult &gain_map,
                                            const std::filesystem::path &path,
-                                           int primary_quality,
                                            int gainmap_quality) {
     using namespace std::chrono;
-    if (gain_map.gray.empty() || gain_map.w == 0 || gain_map.h == 0) {
-        return save_jpeg_atomic(primary_rgb, path, primary_quality);
-    }
+    if (primary_jpg.empty()) throw std::runtime_error("empty primary JPEG");
     const auto t0 = steady_clock::now();
-    std::vector<uint8_t> pri_jpg = encode_jpeg_memory(
-        primary_rgb.pixels.data(), primary_rgb.w, primary_rgb.h, primary_rgb.w * 3u, PixelOrder::RGB, primary_quality);
+    if (gain_map.gray.empty() || gain_map.w == 0 || gain_map.h == 0) {
+        write_bytes_atomic(primary_jpg.data(), primary_jpg.size(), path);
+        JpegEncodeResult res;
+        res.bytes = primary_jpg.size();
+        res.write_ms = duration<double, std::milli>(steady_clock::now() - t0).count();
+        return res;
+    }
     std::vector<uint8_t> gm_jpg = encode_jpeg_memory(
         gain_map.gray.data(), gain_map.w, gain_map.h, gain_map.w, PixelOrder::GRAY, gainmap_quality);
-    std::vector<uint8_t> uhdr = assemble_ultrahdr_jpeg(pri_jpg, gm_jpg, gain_map.max_stops);
+    std::vector<uint8_t> uhdr = assemble_ultrahdr_jpeg(primary_jpg, gm_jpg, gain_map.max_stops);
     const auto t1 = steady_clock::now();
 
     write_bytes_atomic(uhdr.data(), uhdr.size(), path);
