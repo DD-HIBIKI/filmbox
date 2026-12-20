@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install FilmBox 1.0.1 (Native C++20 Fujifilm retro camera) + curated LUTs on Cardputer Zero.
+# Install FilmBox 1.1.0 (Native C++20 Fujifilm retro camera) + curated LUTs on Cardputer Zero.
 # Run ON the device, from the repository root directory.
 set -e
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -8,7 +8,7 @@ SYS_SHARE=/usr/share/filmbox
 SYS_LUTDIR="$SYS_SHARE/luts"
 USER_LUTDIR="$HOME/.config/filmbox/luts"
 
-echo "== 1/4 build FilmBox Native 1.0.1 (if not already built)"
+echo "== 1/4 build FilmBox Native 1.1.0 (if not already built)"
 if [ ! -x "$BIN" ]; then
   (cd "$SRC/native" && chmod +x build.sh && ./build.sh)
 fi

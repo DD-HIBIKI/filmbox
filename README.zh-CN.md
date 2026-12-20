@@ -1,4 +1,4 @@
-# FilmBox 胶片盒子 1.0 (Native C++20)
+# FilmBox 胶片盒子 1.1 (Native C++20)
 
 **为 M5Stack Cardputer Zero 打造的复古原生 C++20 口袋胶片相机。**
 800 万像素全画幅胶片模拟、**iPhone / Android 原生 ISO 21496-1 Ultra HDR**、硬件曝光补偿与白平衡/胶片色偏配方、完整 35mm 胶片拍摄仪式感与超低延迟机械音效、硬件 H.264+AAC 有声录像、扫码传图与自定义 `.cube` 无线上传——全部在 512 MB 内存的树莓派 CM0 + `320×170` 屏幕 + IMX219 上以 **25 fps** 流畅运行。
@@ -91,8 +91,8 @@
 ### 方式一：直接安装 `.deb` 包（推荐）
 
 ```bash
-scp filmbox_1.0.1_arm64.deb pi@<设备IP>:/tmp/
-ssh pi@<设备IP> "sudo dpkg -i /tmp/filmbox_1.0.1_arm64.deb"
+scp filmbox_1.1.0_arm64.deb pi@<设备IP>:/tmp/
+ssh pi@<设备IP> "sudo dpkg -i /tmp/filmbox_1.1.0_arm64.deb"
 ```
 
 安装完成后会在 Cardputer Zero 桌面启动器（APPLaunch）中出现高清富士 X100 相机图标 **FilmBox**。
@@ -110,7 +110,7 @@ cd native
 
 ```bash
 python3 packaging/make_package.py --native-bin native/build/filmbox-native
-# -> ../filmbox_1.0.1_arm64.deb
+# -> ../filmbox_1.1.0_arm64.deb
 ```
 
 ### 诊断与命令行拍照
@@ -139,7 +139,7 @@ luts/               9 支精选 MIT 授权 sRGB .cube 胶片 LUT
 packaging/          ARM64 .deb 打包脚本（make_package.py）与 256×256 商店图标
 screenshots/        由 C++20 UI 引擎直接渲染的 320×170 商店与文档截图
 docs/               商店上架文案（STORE-LISTING.md）、StickS3 取景器完整文档（STICKS3-VIEWFINDER.md）等
-app-builder.json    M5Stack 商店元数据清单（v1.0.1）
+app-builder.json    M5Stack 商店元数据清单（v1.1.0）
 icon-100.png        100×100 高清富士 X100 APPLaunch 图标
 shutter.wav         48 kHz 物理建模镜间快门音效
 ```

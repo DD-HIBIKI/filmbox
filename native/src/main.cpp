@@ -58,7 +58,7 @@ namespace {
 using namespace std::chrono;
 namespace fs = std::filesystem;
 
-constexpr const char *kVersion = "1.0.1";
+constexpr const char *kVersion = "1.1.0";
 
 volatile std::sig_atomic_t g_quit = 0;
 

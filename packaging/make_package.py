@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a Debian/Raspberry Pi OS ARM64 package for FilmBox 1.0.1 (Native C++20).
+"""Build a Debian/Raspberry Pi OS ARM64 package for FilmBox 1.1.0 (Native C++20).
 
 Stages `/usr/bin/filmbox` (compiled native C++20 binary), the 11 curated `.cube`
 LUTs under `/usr/share/filmbox/luts/`, `low-memory.yaml`, `shutter.wav`, MIT
@@ -16,7 +16,7 @@ import subprocess
 import wave
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 
 def write_synthetic_shutter(dst: Path) -> None:
@@ -177,7 +177,7 @@ StartupNotify=false
         encoding="utf-8",
     )
 
-    # 6. Debian package metadata (smoothly upgrades filmbox 0.9.x / 1.0.0 -> 1.0.1 arm64)
+    # 6. Debian package metadata (smoothly upgrades filmbox 0.9.x / 1.0.x -> 1.1.0 arm64)
     (root / "DEBIAN/control").write_text(
         f"""Package: filmbox
 Version: {VERSION}
@@ -189,8 +189,9 @@ Depends: libcamera0.8 | libcamera0.7 | libcamera0.6 | libcamera0.5 | libcamera0.
 Description: FilmBox {VERSION} - Native C++20 Fujifilm retro pixel-art camera for Cardputer Zero
  25fps live OVF & X-Pro3 Sub-LCD viewfinder, full-resolution 8MP 3D LUT film
  simulation (4-core NEON CPU & VC4 zero-copy EGLImage GPU), native RGB565
- gallery, H.264+AAC video recording, timelapse MP4 export, and token-protected
- Wi-Fi QR gallery with .cube LUT upload.
+ gallery, H.264+AAC video recording, timelapse MP4 export, token-protected
+ Wi-Fi QR gallery with .cube LUT upload, and a LIVE MJPEG viewfinder feed for
+ the M5StickS3 waist-level viewfinder (zero-PC Wi-Fi pairing, remote shutter).
 """,
         encoding="utf-8",
     )

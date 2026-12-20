@@ -1,4 +1,4 @@
-# FilmBox Native 1.0
+# FilmBox Native 1.1
 
 **A retro C++20 pocket film camera for M5Stack Cardputer Zero.**
 Full-resolution 8 MP stills with 3D `.cube` film simulation, native **iPhone / Android ISO 21496-1 Ultra HDR**, hardware EV & White Balance controls, authentic 35mm film ritual & low-latency mechanical Foley audio, hardware H.264+AAC video, and a token-protected Wi-Fi QR gallery — all running smoothly at **25 fps** on the Raspberry Pi CM0 (`512 MB` RAM, `320×170` RGB565 LCD, IMX219 8 MP sensor).
@@ -92,8 +92,8 @@ A dedicated, direct-AP-only waist-level viewfinder firmware for **M5StickS3 (SKU
 ### Option 1 — Install `.deb` Package (Recommended)
 
 ```bash
-scp filmbox_1.0.1_arm64.deb pi@<cardputer-zero>:/tmp/
-ssh pi@<cardputer-zero> "sudo dpkg -i /tmp/filmbox_1.0.1_arm64.deb"
+scp filmbox_1.1.0_arm64.deb pi@<cardputer-zero>:/tmp/
+ssh pi@<cardputer-zero> "sudo dpkg -i /tmp/filmbox_1.1.0_arm64.deb"
 ```
 
 **FilmBox** appears automatically in Cardputer Zero's APPLaunch menu (with a crisp Fuji X100 icon).
@@ -111,7 +111,7 @@ Build the `.deb` package from the repository root:
 
 ```bash
 python3 packaging/make_package.py --native-bin native/build/filmbox-native
-# -> ../filmbox_1.0.1_arm64.deb
+# -> ../filmbox_1.1.0_arm64.deb
 ```
 
 ### Diagnostic & Headless CLI
@@ -140,7 +140,7 @@ luts/               9 curated MIT-licensed sRGB .cube film LUTs
 packaging/          ARM64 .deb packager (make_package.py) + 256×256 store icon
 screenshots/        320×170 pixel-exact store & README screenshots rendered from fb_ui.hpp
 docs/               Store listing (STORE-LISTING.md), StickS3 viewfinder manual (STICKS3-VIEWFINDER.md), & tuning guides
-app-builder.json    M5Stack Cardputer Zero App Store metadata (v1.0.1)
+app-builder.json    M5Stack Cardputer Zero App Store metadata (v1.1.0)
 icon-100.png        100×100 crisp Fuji X100 APPLaunch icon
 shutter.wav         48 kHz biquad-modeled mechanical leaf shutter WAV
 ```
