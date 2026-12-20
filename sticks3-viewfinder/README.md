@@ -44,6 +44,8 @@ pio run -e usb -t upload
 - `VF BRIGHT <15..255>` / `VF FPS <1..25>` / `VF CLEAN ON|OFF` — 亮度、帧率与纯净视图
 - `VF DIRECT <ssid> <psk>` — 仍保留串口手动写入兼容 [`tools/direct/pair.py`](../tools/direct/pair.py)
 
+> 独立固件仓库（M5Burner manifest 所在）：<https://github.com/DD-HIBIKI/filmbox-sticks3-viewfinder> · 3D 打印底座：[`hardware/S3-stand.stl`](../hardware/S3-stand.stl)
+
 ## 预编译固件 / Prebuilt firmware
 
 成品烧录镜像见 GitHub Release **[sticks3-viewfinder-v1.0.0](https://github.com/DD-HIBIKI/filmbox/releases/tag/sticks3-viewfinder-v1.0.0)**：

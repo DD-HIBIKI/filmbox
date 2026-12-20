@@ -81,6 +81,8 @@ Press **`H`** anytime (or open **`S` Settings → `KEY SHORTCUTS`**) to browse t
 
 A dedicated, direct-AP-only waist-level viewfinder firmware for **M5StickS3 (SKU: K150)** lives in [`sticks3-viewfinder/`](sticks3-viewfinder/) — see the complete guide in [**STICKS3-VIEWFINDER.md**](docs/STICKS3-VIEWFINDER.md). **No external Joystick HAT, no home Wi-Fi, and no PC setup required**: boot straight into a 15 fps live viewfinder.
 
+> **Quick links**: standalone firmware repo [`DD-HIBIKI/filmbox-sticks3-viewfinder`](https://github.com/DD-HIBIKI/filmbox-sticks3-viewfinder) · prebuilt firmware [Release `sticks3-viewfinder-v1.0.0`](https://github.com/DD-HIBIKI/filmbox/releases/tag/sticks3-viewfinder-v1.0.0) · 3D-printable stand [`hardware/S3-stand.stl`](hardware/S3-stand.stl).
+
 1. **Zero-PC Wireless Pairing (one-time)**: Run [`tools/direct/install.py`](tools/direct/README.md) once on Cardputer Zero (generates a unique per-camera `FilmBox-xxxxxxxx` SSID and random 32-char WPA2 key). Power on an unpaired StickS3 to enter `PAIRING...` automatically (or hold **KEY2** at boot / hold **KEY1+KEY2 for 1.5 s** to re-pair). On CPZ press **`W` → `P`**, verify the matching **4-digit confirmation code** on both screens, and press **`ENTER`** — encrypted credentials are delivered once and CPZ upgrades seamlessly into Direct LIVE.
 2. **Daily Direct Viewfinder**: Power on StickS3 and press **`W` → `L`** on CPZ (either order). Connects directly in `2–4 s` and retries automatically on `NO SIGNAL`.
 3. **2 Onboard Buttons Only**: Front **KEY1** short press triggers instant remote shutter (280 ms blackout + `SAVING...` + automatic quick review); side **KEY2** short press toggles the multi-axis electronic level (landscape / auto `±90°` portrait / `>70°` overhead bullseye); **KEY2** long press (`0.55 s`) toggles clean view (hide/restore all overlays). Auto-dims after 2 min of `NO SIGNAL` and powers off after 10 min on battery.
@@ -135,6 +137,7 @@ native/
   config/           low-memory.yaml (min_unicam_buffers: 2 for 512 MB CM0)
   build.sh          Zero-CMake direct g++ build & test runner
 sticks3-viewfinder/ Standalone M5StickS3 direct wireless viewfinder firmware (X25519 pairing + multi-axis level)
+hardware/           3D-printable StickS3 waist-level viewfinder stand (S3-stand.stl)
 tools/direct/       CPZ direct/pairing hotspot daemon (systemd socket + NetworkManager Wi-Fi restore)
 luts/               9 curated MIT-licensed sRGB .cube film LUTs
 packaging/          ARM64 .deb packager (make_package.py) + 256×256 store icon

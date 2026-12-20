@@ -80,6 +80,8 @@
 
 专为 **M5StickS3（SKU: K150）** 打造的独立纯直连取景器固件位于 [`sticks3-viewfinder/`](sticks3-viewfinder/)，完整架构与操作手册见 [**StickS3 取景器文档**](docs/STICKS3-VIEWFINDER.md)。**无需外接摇杆 HAT、无需家庭 Wi-Fi、无需电脑配置**，开机即直连取景（15 fps）。
 
+> **快速链接**：独立固件仓库 [`DD-HIBIKI/filmbox-sticks3-viewfinder`](https://github.com/DD-HIBIKI/filmbox-sticks3-viewfinder) · 预编译固件 [Release `sticks3-viewfinder-v1.0.0`](https://github.com/DD-HIBIKI/filmbox/releases/tag/sticks3-viewfinder-v1.0.0) · 3D 打印底座 [`hardware/S3-stand.stl`](hardware/S3-stand.stl)。
+
 1. **首次零电脑双机无线配对**：先在 Cardputer Zero 安装一次 [`tools/direct/install.py`](tools/direct/README.md)（自动为每台相机生成随机 `FilmBox-xxxxxxxx` 与 32 位 WPA2 密码）。全新 StickS3 开机自动进入 `PAIRING...`（已配对设备按住 **KEY2** 开机，或运行中同按 **KEY1+KEY2 1.5 秒**）；在 CPZ 拍照界面按 **`W` → `P`**，核对两端屏幕相同的 **4 位确认码** 后按 **`ENTER`**，加密下发凭证并自动无缝切入直连 LIVE。
 2. **日常直连取景**：StickS3 开机 + CPZ 按 **`W` → `L`**（开启顺序不限），`2–4 秒` 自动直连出图；断线出现 `NO SIGNAL` 会自动重试。
 3. **仅板载两键操作**：正面 **KEY1** 短按零延迟快门拍照（280 ms 黑屏反馈 + `SAVING...` + 自动回看）；侧面 **KEY2** 短按开关多轴电子水平仪（横拍 / `±90°` 竖拍自动切换 / `>70°` 俯拍靶心）；**KEY2** 长按 `0.55 秒` 隐藏/恢复全部叠加信息（纯净视图）。离电无信号 2 分钟自动调暗背光，10 分钟自动关机省电。
@@ -134,6 +136,7 @@ native/
   config/           low-memory.yaml（适配 512 MB CM0 的低内存 libcamera 管线配置）
   build.sh          免 CMake 直接 g++ 编译与测试脚本
 sticks3-viewfinder/ M5StickS3 独立无线腰平取景器固件（纯直连、X25519 无线配对、多轴水平仪）
+hardware/           3D 打印 StickS3 腰平取景器底座（S3-stand.stl）
 tools/direct/       CPZ 侧直连/配对热点守护（systemd socket + NetworkManager 自动回连）
 luts/               9 支精选 MIT 授权 sRGB .cube 胶片 LUT
 packaging/          ARM64 .deb 打包脚本（make_package.py）与 256×256 商店图标
