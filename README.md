@@ -3,7 +3,7 @@
 **A retro C++20 pocket film camera for M5Stack Cardputer Zero.**
 Full-resolution 8 MP stills with 3D `.cube` film simulation, native **iPhone / Android ISO 21496-1 Ultra HDR**, hardware EV & White Balance controls, authentic 35mm film ritual & low-latency mechanical Foley audio, hardware H.264+AAC video, and a token-protected Wi-Fi QR gallery — all running smoothly at **25 fps** on the Raspberry Pi CM0 (`512 MB` RAM, `320×170` RGB565 LCD, IMX219 8 MP sensor).
 
-[简体中文](README.zh-CN.md) · [M5Stack Store Listing](docs/STORE-LISTING.md) · [LUT Pack License](luts/README.md)
+[简体中文](README.zh-CN.md) · [M5Stack Store Listing](docs/STORE-LISTING.md) · [LUT Pack License](luts/README.md) · [StickS3 Viewfinder Guide](docs/STICKS3-VIEWFINDER.md)
 
 ![FilmBox X-Pro3 Sub-LCD Viewfinder](screenshots/01-viewfinder.png)
 
@@ -77,17 +77,15 @@ Press **`H`** anytime (or open **`S` Settings → `KEY SHORTCUTS`**) to browse t
 
 ---
 
-## StickS3 wireless viewfinder
+## StickS3 Standalone Wireless Viewfinder
 
-Update FilmBox and Sidekick. Either device can start first. They prefer the existing trusted LAN. After [one-time pairing](tools/direct/README.md), LIVE can start a private camera hotspot when the camera is offline. The StickS3 joins automatically. A brief `NO SIGNAL` during the switch is normal.
+A dedicated, direct-AP-only waist-level viewfinder firmware for **M5StickS3 (SKU: K150)** lives in [`sticks3-viewfinder/`](sticks3-viewfinder/) — see the complete guide in [**STICKS3-VIEWFINDER.md**](docs/STICKS3-VIEWFINDER.md). **No external Joystick HAT, no home Wi-Fi, and no PC setup required**: boot straight into a 15 fps live viewfinder.
 
-1. In FilmBox photo mode, press `W` then `L` to start LIVE.
-2. While Sidekick is idle, hold the joystick for 0.6 seconds. Discovery and reconnection are automatic. No QR scan, IP or key entry is needed.
-3. Press the front button to shoot or the side button to toggle the level. Tap the joystick to hide or restore all overlays. Hold it for 0.6 seconds to return to Sidekick. Overlays are enabled each time you enter the viewfinder.
-4. On the camera, use `O/P` or `-/=` for EV (hold to repeat), `B` for white balance, `Z` for zoom, `A/D` to cycle film looks and `N` to restore NORMAL. With overlays enabled, the latest adjustment appears at the lower left for two seconds. The S3 shows its own battery level continuously and warns when the camera battery reaches 20% or less.
-5. Press `L` or `W` on the camera to stop LIVE. This stops the hotspot and restores automatic Wi-Fi connection.
-
-Allow mDNS and peer traffic for first discovery and address changes. StickS3 remembers the last working address and obtains a temporary key for each session. **Other devices that can discover LIVE on this LAN can also view and trigger the shutter.** The key expires when LIVE closes and grants no gallery or LUT management access.
+1. **Zero-PC Wireless Pairing (one-time)**: Run [`tools/direct/install.py`](tools/direct/README.md) once on Cardputer Zero (generates a unique per-camera `FilmBox-xxxxxxxx` SSID and random 32-char WPA2 key). Power on an unpaired StickS3 to enter `PAIRING...` automatically (or hold **KEY2** at boot / hold **KEY1+KEY2 for 1.5 s** to re-pair). On CPZ press **`W` → `P`**, verify the matching **4-digit confirmation code** on both screens, and press **`ENTER`** — encrypted credentials are delivered once and CPZ upgrades seamlessly into Direct LIVE.
+2. **Daily Direct Viewfinder**: Power on StickS3 and press **`W` → `L`** on CPZ (either order). Connects directly in `2–4 s` and retries automatically on `NO SIGNAL`.
+3. **2 Onboard Buttons Only**: Front **KEY1** short press triggers instant remote shutter (280 ms blackout + `SAVING...` + automatic quick review); side **KEY2** short press toggles the multi-axis electronic level (landscape / auto `±90°` portrait / `>70°` overhead bullseye); **KEY2** long press (`0.55 s`) toggles clean view (hide/restore all overlays). Auto-dims after 2 min of `NO SIGNAL` and powers off after 10 min on battery.
+4. **Live Camera Telemetry & Battery OSD**: Adjustments on CPZ (`O/P` or `-/=` EV, `B` WB, `Z` zoom, `A/D` film LUT, `N` reset to `NORMAL`) appear at the bottom-left of StickS3 for 2 seconds. StickS3 shows its own battery continuously and flashes red `CPZ xx%` when the camera reaches `≤20%`.
+5. **Zero Impact on `W` Wi-Fi QR Photo Share**: Pressing **`W`** alone keeps CPZ on your home Wi-Fi for QR gallery downloads and `.cube` LUT uploads. Only **`L`** / **`P`** temporarily switch to the camera hotspot, and exiting (`L` / `W` / `ESC` / `Q`) automatically restores your saved Wi-Fi. Every LIVE session uses a fresh 24-char ephemeral key with no gallery or LUT access.
 
 ## Installation
 
@@ -136,10 +134,12 @@ native/
   tests/            6 portable C++20 unit test suites (settings, geometry, canvas, LUT, QR, HDR)
   config/           low-memory.yaml (min_unicam_buffers: 2 for 512 MB CM0)
   build.sh          Zero-CMake direct g++ build & test runner
+sticks3-viewfinder/ Standalone M5StickS3 direct wireless viewfinder firmware (X25519 pairing + multi-axis level)
+tools/direct/       CPZ direct/pairing hotspot daemon (systemd socket + NetworkManager Wi-Fi restore)
 luts/               9 curated MIT-licensed sRGB .cube film LUTs
 packaging/          ARM64 .deb packager (make_package.py) + 256×256 store icon
 screenshots/        320×170 pixel-exact store & README screenshots rendered from fb_ui.hpp
-docs/               M5Stack Store Listing copy (STORE-LISTING.md) & IMX219 tuning guide
+docs/               Store listing (STORE-LISTING.md), StickS3 viewfinder manual (STICKS3-VIEWFINDER.md), & tuning guides
 app-builder.json    M5Stack Cardputer Zero App Store metadata (v1.0.1)
 icon-100.png        100×100 crisp Fuji X100 APPLaunch icon
 shutter.wav         48 kHz biquad-modeled mechanical leaf shutter WAV

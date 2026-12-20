@@ -3,7 +3,7 @@
 **为 M5Stack Cardputer Zero 打造的复古原生 C++20 口袋胶片相机。**
 800 万像素全画幅胶片模拟、**iPhone / Android 原生 ISO 21496-1 Ultra HDR**、硬件曝光补偿与白平衡/胶片色偏配方、完整 35mm 胶片拍摄仪式感与超低延迟机械音效、硬件 H.264+AAC 有声录像、扫码传图与自定义 `.cube` 无线上传——全部在 512 MB 内存的树莓派 CM0 + `320×170` 屏幕 + IMX219 上以 **25 fps** 流畅运行。
 
-[English](README.md) · [M5Stack 商店上架说明](docs/STORE-LISTING.md) · [LUT 授权清单](luts/README.md)
+[English](README.md) · [M5Stack 商店上架说明](docs/STORE-LISTING.md) · [LUT 授权清单](luts/README.md) · [StickS3 无线取景器文档](docs/STICKS3-VIEWFINDER.md)
 
 ![FilmBox 复古双屏取景界面](screenshots/01-viewfinder.png)
 
@@ -76,17 +76,15 @@
 
 ---
 
-## StickS3 无线腰平取景器
+## StickS3 独立无线腰平取景器
 
-更新 FilmBox 和 Sidekick 固件后，两端优先使用已有的可信局域网，开启顺序不限。完成[一次性直连配对](tools/direct/README.md)后，外出时无需路由器或手机热点。CPZ 在 LIVE 中找不到 Wi-Fi 时会启动专用加密热点，S3 自动加入。切换期间可能短暂显示 `NO SIGNAL`。
+专为 **M5StickS3（SKU: K150）** 打造的独立纯直连取景器固件位于 [`sticks3-viewfinder/`](sticks3-viewfinder/)，完整架构与操作手册见 [**StickS3 取景器文档**](docs/STICKS3-VIEWFINDER.md)。**无需外接摇杆 HAT、无需家庭 Wi-Fi、无需电脑配置**，开机即直连取景（15 fps）。
 
-1. 在 FilmBox 拍照模式按 `W` 再按 `L`，看到 `LIVE` 角标。
-2. Sidekick 空闲时按住摇杆 0.6 秒进入取景器。无需扫码或输入 IP、密钥。出现 `NO SIGNAL` 时会自动重试。
-3. 正面键拍照，侧键开关水平仪。短按摇杆隐藏或恢复全部叠加信息，长按 0.6 秒返回 Sidekick。每次进入取景器都会恢复普通显示。
-4. 在 CPZ 上用 `O/P` 或 `-/=` 调整 EV（可长按），`B` 切换白平衡，`Z` 切换变焦，`A/D` 切换胶片，`N` 恢复 NORMAL。普通显示下，S3 左下角显示最近一次调整的值，2 秒后消失。S3 电量常显，CPZ 电量仅在 20% 及以下时提醒。
-5. 在 CPZ 上按 `L` 或 `W` 结束 LIVE。相机会关闭专用热点，恢复已保存网络的自动连接。
-
-首次发现或相机地址变化时，局域网需允许 mDNS 和设备间通信。StickS3 只记住上次成功的相机地址，每次 LIVE 都重新获取临时密钥。**同一局域网内能发现 LIVE 的设备也可观看和触发快门**。临时密钥没有相册或 LUT 管理权限，退出 LIVE 即失效。
+1. **首次零电脑双机无线配对**：先在 Cardputer Zero 安装一次 [`tools/direct/install.py`](tools/direct/README.md)（自动为每台相机生成随机 `FilmBox-xxxxxxxx` 与 32 位 WPA2 密码）。全新 StickS3 开机自动进入 `PAIRING...`（已配对设备按住 **KEY2** 开机，或运行中同按 **KEY1+KEY2 1.5 秒**）；在 CPZ 拍照界面按 **`W` → `P`**，核对两端屏幕相同的 **4 位确认码** 后按 **`ENTER`**，加密下发凭证并自动无缝切入直连 LIVE。
+2. **日常直连取景**：StickS3 开机 + CPZ 按 **`W` → `L`**（开启顺序不限），`2–4 秒` 自动直连出图；断线出现 `NO SIGNAL` 会自动重试。
+3. **仅板载两键操作**：正面 **KEY1** 短按零延迟快门拍照（280 ms 黑屏反馈 + `SAVING...` + 自动回看）；侧面 **KEY2** 短按开关多轴电子水平仪（横拍 / `±90°` 竖拍自动切换 / `>70°` 俯拍靶心）；**KEY2** 长按 `0.55 秒` 隐藏/恢复全部叠加信息（纯净视图）。离电无信号 2 分钟自动调暗背光，10 分钟自动关机省电。
+4. **相机参数联动与电量监控**：在 CPZ 用 `O/P`（或 `-/=`）调 EV、`B` 切白平衡、`Z` 切变焦、`A/D` 切胶片、`N` 回 `NORMAL`，StickS3 左下角会同步提示 2 秒；左上角常显 StickS3 电量，CPZ 电量 `≤20%` 时右上角红字告警。
+5. **不影响原 `W` 扫码相册分享**：在 CPZ 仅按 **`W`** 仍留在原有家庭 Wi-Fi 正常传图与上传 `.cube` LUT；仅按 `L` / `P` 时临时切热点，按 `L` / `W` / `ESC` / `Q` 退出后自动恢复家庭 Wi-Fi。每次 LIVE 使用独立 24 位临时会话密钥，无相册或 LUT 管理权限，退出即失效。
 
 ## 安装与构建
 
@@ -135,10 +133,12 @@ native/
   tests/            6 套可移植 C++20 单元测试（settings / geometry / canvas / lut / qr / hdr）
   config/           low-memory.yaml（适配 512 MB CM0 的低内存 libcamera 管线配置）
   build.sh          免 CMake 直接 g++ 编译与测试脚本
+sticks3-viewfinder/ M5StickS3 独立无线腰平取景器固件（纯直连、X25519 无线配对、多轴水平仪）
+tools/direct/       CPZ 侧直连/配对热点守护（systemd socket + NetworkManager 自动回连）
 luts/               9 支精选 MIT 授权 sRGB .cube 胶片 LUT
 packaging/          ARM64 .deb 打包脚本（make_package.py）与 256×256 商店图标
 screenshots/        由 C++20 UI 引擎直接渲染的 320×170 商店与文档截图
-docs/               M5Stack Cardputer Zero 商店上架文案与流程（STORE-LISTING.md）
+docs/               商店上架文案（STORE-LISTING.md）、StickS3 取景器完整文档（STICKS3-VIEWFINDER.md）等
 app-builder.json    M5Stack 商店元数据清单（v1.0.1）
 icon-100.png        100×100 高清富士 X100 APPLaunch 图标
 shutter.wav         48 kHz 物理建模镜间快门音效

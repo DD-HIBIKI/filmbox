@@ -2,6 +2,8 @@
 
 专为 **M5StickS3 (SKU: K150)** 打造的开源公开发布版取景器固件，无需外接摇杆 HAT、无需家庭 Wi-Fi、无需电脑配置：**双机一键无线配对后，开机即直连 Cardputer Zero FilmBox**（15 fps、ROM 硬件加速 TJpgDec + SPI DMA 双缓冲）。
 
+> 完整架构、安全协议、水平仪标定、OTA 与排查手册见：[`docs/STICKS3-VIEWFINDER.md`](../docs/STICKS3-VIEWFINDER.md)
+
 ## 按键说明（仅用板载两颗按键）
 
 | 按键 | 操作 | 功能 |
