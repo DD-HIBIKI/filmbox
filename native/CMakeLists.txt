@@ -108,6 +108,11 @@ target_link_libraries(live_tests PRIVATE fb_core)
 target_compile_options(live_tests PRIVATE ${FB_TEST_FLAGS})
 add_test(NAME live_tests COMMAND live_tests)
 
+add_executable(pair_tests tests/pair_tests.cpp)
+target_link_libraries(pair_tests PRIVATE fb_core)
+target_compile_options(pair_tests PRIVATE ${FB_TEST_FLAGS})
+add_test(NAME pair_tests COMMAND pair_tests)
+
 if(WIN32)
   set(FB_TEST_TMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_tmp")
   file(MAKE_DIRECTORY "${FB_TEST_TMP_DIR}")

@@ -482,6 +482,7 @@ def main() -> int:
             ("hdr_tests", []),
             ("imu_tests", []),
             ("live_tests", []),
+            ("pair_tests", []),
         ]
         for tn, extra_objs in test_specs:
             t_out = build_dir / tn

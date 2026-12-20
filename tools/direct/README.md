@@ -1,22 +1,23 @@
-# FilmBox 户外取景
+# FilmBox 直连取景器与双机无线配对
 
-已配对的设备无需重复配置。CPZ 在拍照模式按 `W`、`L`，StickS3 空闲时长按摇杆 0.6 秒，两边顺序不限。保持两端 Wi-Fi 开启。
+已配对的设备无需路由器或手机热点。CPZ 在拍照模式按 **`W` → `L`** 启动专属加密热点（`10.77.53.1`），StickS3 开机直连（`10.77.53.2`），顺序不限。
 
-- CPZ 优先使用已有 Wi-Fi。只有 LIVE 且相机没有网络地址、无线网卡持续处于未连接状态时，才启动专用热点。只打开相册分享或系统关闭无线电时不会开热点。
-- S3 优先搜索局域网，找不到相机再尝试配对的热点。屏幕可能短暂显示 `NO SIGNAL`。直连时 CPZ 为 `10.77.53.1`，S3 为 `10.77.53.2`。直连使用 2.4 GHz 信道 6、WPA2 和静态地址，不需要 DHCP 或互联网。
-- 在 CPZ 上按 `L` 或 `W` 结束 LIVE，热点随之关闭。S3 长按摇杆退出取景，恢复 Sidekick 保存的网络。为避免中途断流，回家后正在使用的直连会保持到退出 LIVE。
-- 如果 CPZ 已连到访客 Wi-Fi 但设备间通信被隔离，系统仍会保留该网络。先断开该网络并保持 Wi-Fi 开启。直连只在 CPZ 离线时接管。
+- **不影响原照片分享**：仅按 **`W`** 打开二维码相册时仍保留在原有家庭 Wi-Fi，不切热点；按 **`L`** 进入 LIVE 才临时切换至专属热点 `FilmBox-xxxxxxxx`，退出 LIVE 后自动恢复原先保存的 Wi-Fi。
+- **独立随机凭证**：每台 CPZ 在运行 `install.py` 时生成唯一的 `FilmBox-xxxxxxxx` 与 32 位 WPA2-CCMP 密码；固件不含任何固定密码。
+- **双机无线一键配对（无需电脑）**：
+  1. StickS3 全新开机自动进入 `PAIRING`（已配对设备按住 **KEY2** 开机，或运行中同时按住 **KEY1+KEY2 1.5 秒**）；
+  2. CPZ 在拍照模式按 **`W` → `P`**，开启 60 秒临时配对热点 `FilmBox-PAIR-xxxx`；
+  3. 双方通过 X25519 密钥协商在各自屏幕显示同一个 **4 位确认码**，在 CPZ 按 **`ENTER`** 确认 → 加密下发专属热点凭证并写入 StickS3 NVS → 自动切换至正式直连 LIVE。
 
-## 首次安装或更换设备
+## 首次安装（Cardputer Zero）
 
-先更新两端程序。以下步骤适用于使用 NetworkManager、systemd、`wlan0` 和用户 `pi` 的 Cardputer Zero。热点支持是可选组件，单独安装 FilmBox 主程序不会自动更改系统网络配置。
+以下步骤适用于使用 NetworkManager、systemd、`wlan0` 和用户 `pi` 的 Cardputer Zero：
 
-1. 将本目录复制到 CPZ，在设备端目录内运行 `sudo python3 -I install.py`。它安装一个默认不自动激活的热点配置和一个仅本机 `pi` 用户可连接的 systemd 套接字。重装保留原配对信息。
-2. 将 S3 用 USB 连到电脑，退出取景器。电脑需有 Python、pyserial 和已配置公钥登录的 SSH 别名。运行 `python tools/direct/pair.py COM3 cpz`，按提示输入相机 sudo 密码。可用 `--address` 覆盖别名的主机地址。脚本通过 SSH 读取本机专用密钥并经 USB 写入 S3，密钥不会显示在终端。
-3. 115200 波特率下发送 `VF STATUS`。配对后显示 `configured=1`，连接热点时显示 `direct=1`，成功接收首帧后显示 `paired=1`。如需解除热点配对，在 S3 空闲时发送 `VF DIRECT OFF`。
+1. 在 CPZ 上运行 `sudo python3 -I install.py`（创建 `filmbox-direct` 与 `filmbox-pair` 两个 NM 配置并启用 `filmbox-direct.socket`；重装保留原有 `filmbox-direct` 凭证）。
+2. 如需通过 USB 脚本手动配对（备选），仍可使用 `python tools/direct/pair.py COM3 cpz`（先在 StickS3 串口发送 `VF STOP` 使其处于 `active=0`）。
 
-CPZ 端可用 `journalctl -u 'filmbox-direct@*'` 检查热点启动和恢复记录。要禁用直连，先退出 LIVE，再运行 `sudo systemctl disable --now filmbox-direct.socket`。原来的局域网取景仍可用。
+## 诊断与验证
 
-## 验证
-
-`python tools/direct/test_direct.py` 使用模拟网络状态，不改变主机网络。相机空闲时可在 CPZ 运行 `python3 native/tests/live_device.py /usr/bin/filmbox --controls-only`，用临时设置验证 EV 连按、白平衡、变焦和连续 MJPEG，不拍照。
+- CPZ 查看热点日志：`journalctl -u 'filmbox-direct@*'`
+- 停用直连守护：`sudo systemctl disable --now filmbox-direct.socket`
+- 运行离线单测：`python tools/direct/test_direct.py`

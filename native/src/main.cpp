@@ -315,6 +315,7 @@ enum class Overlay {
     WifiShare = 5,
     SettingsMenu = 6,
     LiveView,
+    PairViewfinder,
 };
 
 }  // namespace
@@ -806,6 +807,8 @@ int main(int argc, char **argv) {
                 gallery->draw(canvas);
             } else if (overlay == Overlay::WifiShare && wifi_server) {
                 wifi_server->draw_overlay(canvas, !wifi_return_to_gallery && ui.mode == fb::Mode::Photo);
+            } else if (overlay == Overlay::PairViewfinder && wifi_server) {
+                wifi_server->draw_pair_overlay(canvas);
             } else if (roll_rewind_active) {
                 const double elapsed = duration<double>(steady_clock::now() - roll_rewind_start).count();
                 const float prog = static_cast<float>(std::clamp(elapsed / 1.15, 0.0, 1.0));
@@ -926,7 +929,7 @@ int main(int argc, char **argv) {
                 t_last_overlay_draw = steady_clock::now() - seconds(1);
                 draw_current_frame();
             } else {
-                const bool paused = overlay == Overlay::WifiShare;
+                const bool paused = overlay == Overlay::WifiShare || overlay == Overlay::PairViewfinder;
                 overlay = Overlay::None;
                 fb::reclaim_heap();
                 if (paused) camera.resume_preview();
@@ -1670,12 +1673,28 @@ int main(int argc, char **argv) {
                 }
                 return;
             }
+            if (overlay == Overlay::PairViewfinder) {
+                if (code == KEY_ENTER || code == KEY_6 || code == KEY_SPACE) {
+                    if (wifi_server) wifi_server->confirm_pairing();
+                    draw_current_frame();
+                } else if (code == KEY_ESC || code == KEY_W || code == KEY_BACKSPACE || code == KEY_Q) {
+                    if (wifi_server) wifi_server->cancel_pairing();
+                    close_wifi_share();
+                    if (code == KEY_Q) g_quit = 1;
+                }
+                return;
+            }
             if (overlay == Overlay::WifiShare) {
                 if (code == KEY_L && !wifi_return_to_gallery && ui.mode == fb::Mode::Photo) {
                     camera.resume_preview();
                     reset_preview_clocks();
                     overlay = Overlay::LiveView;
                     wifi_server->enable_live(/*allow_direct=*/true);
+                } else if (code == KEY_P && !wifi_return_to_gallery && ui.mode == fb::Mode::Photo) {
+                    overlay = Overlay::PairViewfinder;
+                    wifi_server->start_pairing();
+                    t_last_overlay_draw = steady_clock::now() - seconds(1);
+                    draw_current_frame();
                 } else if (code == KEY_ESC || code == KEY_W || code == KEY_ENTER || code == KEY_BACKSPACE) {
                     close_wifi_share();
                 } else if (code == KEY_Q) {
@@ -2231,19 +2250,38 @@ int main(int argc, char **argv) {
 
             if (wifi_server && now_t >= next_network_check) {
                 wifi_server->refresh_network();
-                next_network_check = now_t + seconds(2);
+                const bool settling = (overlay == Overlay::LiveView) &&
+                                      (wifi_server->host_port().starts_with("127.0.0.1:") ||
+                                       wifi_server->host_port().starts_with("10.77.54."));
+                next_network_check = now_t + milliseconds(settling ? 400 : 2000);
             }
             if (overlay == Overlay::LiveView && wifi_server && !ui.busy &&
                 !video_rec.active() && !timelapse.active() && wifi_server->capture_requested()) {
                 do_capture_photo(/*remote=*/true);
             }
 
-            // Paused-camera overlays: Gallery or Wi-Fi QR Share
-            if (overlay == Overlay::Gallery || overlay == Overlay::WifiShare) {
+            // Paused-camera overlays: Gallery, Wi-Fi QR Share, or StickS3 Wireless Pairing
+            if (overlay == Overlay::Gallery || overlay == Overlay::WifiShare ||
+                overlay == Overlay::PairViewfinder) {
                 t_last_frame = steady_clock::now();
                 if (overlay == Overlay::Gallery && gallery) {
                     gallery->tick();
                     if (display && now_t - t_last_overlay_draw >= milliseconds(40)) {
+                        t_last_overlay_draw = now_t;
+                        draw_current_frame();
+                    }
+                } else if (overlay == Overlay::PairViewfinder && wifi_server) {
+                    wifi_server->poll_pairing();
+                    if (wifi_server->pair_ready_for_live()) {
+                        camera.resume_preview();
+                        reset_preview_clocks();
+                        overlay = Overlay::LiveView;
+                        wifi_server->enable_live(/*allow_direct=*/true);
+                        set_status("STICKS3 PAIRED - LIVE", 3);
+                        draw_current_frame();
+                        continue;
+                    }
+                    if (display && now_t - t_last_overlay_draw >= milliseconds(120)) {
                         t_last_overlay_draw = now_t;
                         draw_current_frame();
                     }

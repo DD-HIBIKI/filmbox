@@ -18,7 +18,7 @@ def check(binary, home, wide):
     settings = dict(view_framing="wide" if wide else "full43", sound=False,
                     filter="NORMAL" if wide else "LUT:fuji_classic_chrome")
     (token.parent / "settings.json").write_text(json.dumps(settings))
-    env = dict(os.environ, HOME=str(home))
+    env = dict(os.environ, HOME=str(home), FILMBOX_NO_DIRECT="1")
     env.pop("FILMBOX_SHARE_TOKEN", None)
     env.pop("FILMBOX_DUMP_HDR_RAW", None)
     log = home / "log"

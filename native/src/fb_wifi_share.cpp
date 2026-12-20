@@ -6,6 +6,7 @@
 #include <cctype>
 #include "fb_log.hpp"
 #include "fb_lut.hpp"
+#include "fb_pair_crypto.hpp"
 #include "fb_settings.hpp"
 #include "fb_ui.hpp"
 
@@ -52,6 +53,36 @@ std::string generate_token(size_t len = 12) {
     }
     for (size_t i = 0; i < len; ++i) out[i] = kAlpha[raw[i] & 63u];
     return out;
+}
+
+void fill_random_bytes(uint8_t *dst, size_t len) {
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    bool got = false;
+    if (fd >= 0) {
+        got = (::read(fd, dst, len) == static_cast<ssize_t>(len));
+        ::close(fd);
+    }
+    if (!got) {
+        std::random_device rd;
+        for (size_t i = 0; i < len; ++i) dst[i] = static_cast<uint8_t>(rd() & 0xFFu);
+    }
+}
+
+bool is_pair_peer(int client_fd) noexcept {
+    sockaddr_in peer{};
+    socklen_t plen = sizeof(peer);
+    if (::getpeername(client_fd, reinterpret_cast<sockaddr *>(&peer), &plen) != 0 ||
+        peer.sin_family != AF_INET) {
+        return false;
+    }
+    const uint32_t ip = ntohl(peer.sin_addr.s_addr);
+    // Only accept pairing requests from the dedicated pairing AP subnet 10.77.54.0/24.
+    if ((ip & 0xFFFFFF00u) == 0x0A4D3600u) return true;
+    if (ip == 0x7F000001u) {
+        const char *allow = std::getenv("FILMBOX_ALLOW_LOOPBACK_PAIR");
+        return allow && allow[0] == '1';
+    }
+    return false;
 }
 
 // Also embedded in URLs, cookies and JS literals.
@@ -759,7 +790,12 @@ bool WifiShareServer::start(std::string *err_out) {
 void WifiShareServer::stop() noexcept {
     if (!running_.exchange(false)) return;
     allow_direct_ = false;
-    update_direct(false);
+    {
+        std::lock_guard lock(mu_);
+        wipe_pair_secrets_locked();
+        pair_phase_ = PairPhase::Idle;
+    }
+    close_direct_socket();
     stop_mdns();
     {
         std::lock_guard lock(mu_);
@@ -823,7 +859,7 @@ void WifiShareServer::refresh_network() {
         osd_.battery(pct);
     }
     const auto ip = detect_lan_ip();
-    update_direct(ip == "127.0.0.1" || ip == "10.77.53.1");
+    update_direct();
     const auto address = ip + ":" + std::to_string(bound_port_);
     if (address == host_port_ && (mdns_running_ || ip == "127.0.0.1")) return;
     stop_mdns();
@@ -833,31 +869,339 @@ void WifiShareServer::refresh_network() {
     start_mdns();
 }
 
-void WifiShareServer::update_direct(bool offline) {
-    // Never run NetworkManager or wait for association on the UI thread.
-    // Exiting LIVE or terminating the process releases the socket, even on a crash.
-    const bool want = allow_direct_ && offline;
+void WifiShareServer::wipe_pair_secrets_locked() noexcept {
+    auto wipe_str = [](std::string &s) {
+        for (volatile char &ch : s) ch = 0;
+        s.clear();
+    };
+    wipe_str(pair_psk_);
+    wipe_str(pair_ssid_);
+    wipe_str(pair_sid_);
+    pair_shared_.fill(0);
+    pair_nonce_.fill(0);
+    pair_sas_ = 0;
+}
+
+void WifiShareServer::close_direct_socket() noexcept {
     if (direct_fd_ >= 0) {
-        pollfd pfd{direct_fd_, POLLIN | POLLRDHUP, 0};
-        if (want && ::poll(&pfd, 1, 0) <= 0) return;
         ::close(direct_fd_);
         direct_fd_ = -1;
     }
-    if (!want) return;
+    direct_lease_ = DirectLease::None;
+    direct_rx_.clear();
+}
+
+bool WifiShareServer::open_direct_lease(DirectLease want) {
+    if (want == DirectLease::None) {
+        close_direct_socket();
+        return true;
+    }
+    const char *no_direct = std::getenv("FILMBOX_NO_DIRECT");
+    if (no_direct && no_direct[0] == '1') {
+        return false;
+    }
+    const char *cmd = (want == DirectLease::Pair) ? "pair\n" : "direct\n";
+    // Seamless in-place upgrade from Pairing AP -> Direct LIVE AP on the same lease socket.
+    if (direct_fd_ >= 0) {
+        if (direct_lease_ == want) return true;
+        if (direct_lease_ == DirectLease::Pair && want == DirectLease::Direct) {
+            if (send_all(direct_fd_, cmd, std::strlen(cmd))) {
+                direct_lease_ = DirectLease::Direct;
+                log_event("DIRECT", "upgraded lease pair -> direct");
+                return true;
+            }
+        }
+        close_direct_socket();
+    }
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strcpy(addr.sun_path, "/run/filmbox-direct.sock");
     int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return;
-    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) direct_fd_ = fd;
-    else ::close(fd);
+    if (fd < 0) return false;
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+    if (!send_all(fd, cmd, std::strlen(cmd))) {
+        ::close(fd);
+        return false;
+    }
+    direct_fd_ = fd;
+    direct_lease_ = want;
+    direct_rx_.clear();
+    return true;
+}
+
+void WifiShareServer::poll_direct_socket() {
+    if (direct_fd_ < 0) return;
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(direct_fd_, buf, sizeof(buf));
+        if (n > 0) {
+            direct_rx_.append(buf, static_cast<size_t>(n));
+            size_t nl = 0;
+            while ((nl = direct_rx_.find('\n')) != std::string::npos) {
+                std::string line = direct_rx_.substr(0, nl);
+                direct_rx_.erase(0, nl + 1);
+                while (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.starts_with("PAIR ")) {
+                    const size_t sp = line.find(' ', 5);
+                    if (sp != std::string::npos) {
+                        std::string ssid = line.substr(5, sp - 5);
+                        std::string psk = line.substr(sp + 1);
+                        if (ssid.starts_with("FilmBox-") && ssid.size() == 16 && psk.size() == 32) {
+                            std::lock_guard lock(mu_);
+                            if (pair_phase_ == PairPhase::StartingAp) {
+                                pair_ssid_ = std::move(ssid);
+                                pair_psk_ = std::move(psk);
+                                pair_ap_ssid_ = std::string(fbpair::kPairApPrefix) + pair_ssid_.substr(12, 4);
+                                pair_phase_ = PairPhase::WaitingPeer;
+                                pair_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                                log_event("PAIR", "pairing AP ready ssid=" + pair_ap_ssid_);
+                            }
+                        }
+                    }
+                    for (volatile char &ch : line) ch = 0;
+                } else if (line.starts_with("ERR ")) {
+                    std::lock_guard lock(mu_);
+                    if (pair_phase_ == PairPhase::StartingAp || pair_phase_ == PairPhase::WaitingPeer) {
+                        pair_error_ = line.substr(4);
+                        pair_phase_ = PairPhase::Failed;
+                    }
+                    log_event("DIRECT", "helper " + line);
+                } else if (line == "OK") {
+                    log_event("DIRECT", "dedicated camera AP active");
+                }
+            }
+            continue;
+        }
+        if (n == 0) {
+            close_direct_socket();
+            std::lock_guard lock(mu_);
+            if (pair_phase_ == PairPhase::StartingAp || pair_phase_ == PairPhase::WaitingPeer) {
+                pair_error_ = "DIRECT AP CLOSED";
+                pair_phase_ = PairPhase::Failed;
+            }
+            return;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        if (errno == EINTR) continue;
+        close_direct_socket();
+        return;
+    }
+}
+
+void WifiShareServer::update_direct() {
+    poll_direct_socket();
+    if (direct_lease_ == DirectLease::Pair) return;
+    if (!allow_direct_) {
+        close_direct_socket();
+        return;
+    }
+    if (direct_fd_ < 0) {
+        (void)open_direct_lease(DirectLease::Direct);
+    }
 }
 
 void WifiShareServer::enable_live(bool allow_direct) {
+    {
+        std::lock_guard lock(mu_);
+        wipe_pair_secrets_locked();
+        pair_phase_ = PairPhase::Idle;
+    }
     live_ = true;
     allow_direct_ = allow_direct;
-    if (allow_direct_) refresh_network();
+    if (allow_direct_) {
+        (void)open_direct_lease(DirectLease::Direct);
+        refresh_network();
+    }
     log_event("LIVE", "started " + host_port_);
+}
+
+void WifiShareServer::start_pairing() {
+    allow_direct_ = false;
+    {
+        std::lock_guard lock(mu_);
+        wipe_pair_secrets_locked();
+        pair_error_.clear();
+        pair_ap_ssid_.clear();
+        pair_phase_ = PairPhase::StartingAp;
+        pair_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(65);
+    }
+    if (!open_direct_lease(DirectLease::Pair)) {
+        std::lock_guard lock(mu_);
+        pair_phase_ = PairPhase::Failed;
+        pair_error_ = "DIRECT AP NOT INSTALLED";
+        log_event("PAIR", "failed: filmbox-direct.socket unavailable");
+        return;
+    }
+    log_event("PAIR", "starting pairing AP");
+}
+
+void WifiShareServer::cancel_pairing() {
+    {
+        std::lock_guard lock(mu_);
+        wipe_pair_secrets_locked();
+        pair_phase_ = PairPhase::Idle;
+    }
+    if (direct_lease_ == DirectLease::Pair) {
+        close_direct_socket();
+    }
+    log_event("PAIR", "cancelled");
+}
+
+void WifiShareServer::confirm_pairing() {
+    std::lock_guard lock(mu_);
+    if (pair_phase_ == PairPhase::ConfirmCode) {
+        pair_phase_ = PairPhase::Approved;
+        pair_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        log_event("PAIR", "user confirmed SAS code");
+    }
+}
+
+void WifiShareServer::poll_pairing() {
+    poll_direct_socket();
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(mu_);
+    if ((pair_phase_ == PairPhase::StartingAp || pair_phase_ == PairPhase::WaitingPeer ||
+         pair_phase_ == PairPhase::ConfirmCode || pair_phase_ == PairPhase::Approved) &&
+        now >= pair_deadline_) {
+        wipe_pair_secrets_locked();
+        pair_error_ = (pair_phase_ == PairPhase::StartingAp) ? "DIRECT AP START TIMEOUT" : "PAIRING TIMED OUT";
+        pair_phase_ = PairPhase::Failed;
+        log_event("PAIR", "timed out");
+    }
+}
+
+bool WifiShareServer::pair_ready_for_live() const {
+    std::lock_guard lock(mu_);
+    if (pair_phase_ != PairPhase::Done) return false;
+    return std::chrono::steady_clock::now() - pair_done_at_ >= std::chrono::milliseconds(350);
+}
+
+PairSnapshot WifiShareServer::pair_snapshot() const {
+    std::lock_guard lock(mu_);
+    PairSnapshot snap;
+    snap.phase = pair_phase_;
+    snap.sas_code = pair_sas_;
+    snap.pair_ap_ssid = pair_ap_ssid_;
+    snap.error = pair_error_;
+    const auto now = std::chrono::steady_clock::now();
+    if (pair_deadline_ > now) {
+        snap.seconds_left = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::seconds>(pair_deadline_ - now).count());
+    }
+    return snap;
+}
+
+void WifiShareServer::handle_pair_request(int client_fd,
+                                          std::string_view method,
+                                          std::string_view path_part,
+                                          std::string_view query_part) {
+    if (!is_pair_peer(client_fd)) {
+        send_simple_response(client_fd, "403 Forbidden", "text/plain", "Pairing restricted to pairing AP\n");
+        return;
+    }
+
+    if (path_part == "/pair/start") {
+        if (method != "POST") {
+            send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "POST required\n");
+            return;
+        }
+        const std::string pub_hex = extract_query_param(query_part, "pub");
+        uint8_t pub_s3[32]{};
+        if (!fbpair::from_hex(pub_hex.data(), pub_hex.size(), pub_s3, 32) || fbpair::is_all_zero32(pub_s3)) {
+            send_simple_response(client_fd, "400 Bad Request", "text/plain", "invalid pub\n");
+            return;
+        }
+
+        uint8_t priv_cpz[32]{}, pub_cpz[32]{}, shared[32]{}, nonce[16]{}, sid_raw[8]{};
+        fill_random_bytes(priv_cpz, sizeof(priv_cpz));
+        fill_random_bytes(nonce, sizeof(nonce));
+        fill_random_bytes(sid_raw, sizeof(sid_raw));
+        fbpair::x25519_public(pub_cpz, priv_cpz);
+        fbpair::x25519(shared, priv_cpz, pub_s3);
+        std::memset(priv_cpz, 0, sizeof(priv_cpz));
+        if (fbpair::is_all_zero32(shared)) {
+            send_simple_response(client_fd, "400 Bad Request", "text/plain", "weak key\n");
+            return;
+        }
+
+        char sid_hex[17]{}, pub_out_hex[65]{}, nonce_hex[33]{};
+        fbpair::to_hex(sid_raw, 8, sid_hex);
+        fbpair::to_hex(pub_cpz, 32, pub_out_hex);
+        fbpair::to_hex(nonce, 16, nonce_hex);
+        const uint32_t sas = fbpair::sas_code(shared, pub_s3, pub_cpz);
+
+        {
+            std::lock_guard lock(mu_);
+            if (pair_phase_ != PairPhase::WaitingPeer && pair_phase_ != PairPhase::ConfirmCode) {
+                std::memset(shared, 0, sizeof(shared));
+                send_simple_response(client_fd, "503 Service Unavailable", "text/plain", "pairing not active\n");
+                return;
+            }
+            pair_sid_ = sid_hex;
+            std::memcpy(pair_shared_.data(), shared, 32);
+            std::memcpy(pair_nonce_.data(), nonce, 16);
+            pair_sas_ = sas;
+            pair_phase_ = PairPhase::ConfirmCode;
+            const auto min_dead = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+            if (pair_deadline_ < min_dead) pair_deadline_ = min_dead;
+        }
+        std::memset(shared, 0, sizeof(shared));
+
+        char body[160];
+        std::snprintf(body, sizeof(body), "id=%s&pub=%s&nonce=%s\n", sid_hex, pub_out_hex, nonce_hex);
+        log_event("PAIR", "peer connected; awaiting ENTER confirm");
+        send_simple_response(client_fd, "200 OK", "text/plain", body);
+        return;
+    }
+
+    if (path_part == "/pair/poll") {
+        if (method != "GET") {
+            send_simple_response(client_fd, "405 Method Not Allowed", "text/plain", "GET required\n");
+            return;
+        }
+        const std::string sid = extract_query_param(query_part, "id");
+        std::string ct_hex;
+        char mac_hex[65]{};
+        int status_code = 410;
+        {
+            std::lock_guard lock(mu_);
+            if (sid.empty() || !ct_equal(sid, pair_sid_)) {
+                status_code = 410;
+            } else if (pair_phase_ == PairPhase::ConfirmCode) {
+                status_code = 202;
+            } else if (pair_phase_ == PairPhase::Approved) {
+                const std::string plain = pair_ssid_ + " " + pair_psk_;
+                std::vector<uint8_t> ct(plain.size());
+                uint8_t mac[32]{};
+                fbpair::encrypt_payload(pair_shared_.data(), pair_nonce_.data(),
+                                        reinterpret_cast<const uint8_t *>(plain.data()), plain.size(),
+                                        ct.data(), mac);
+                ct_hex.resize(ct.size() * 2 + 1);
+                fbpair::to_hex(ct.data(), ct.size(), ct_hex.data());
+                ct_hex.pop_back();
+                fbpair::to_hex(mac, 32, mac_hex);
+                wipe_pair_secrets_locked();
+                pair_phase_ = PairPhase::Done;
+                pair_done_at_ = std::chrono::steady_clock::now();
+                status_code = 200;
+            }
+        }
+        if (status_code == 202) {
+            send_simple_response(client_fd, "202 Accepted", "text/plain", "status=waiting\n");
+        } else if (status_code == 200) {
+            log_event("PAIR", "delivered encrypted direct credentials; completing");
+            send_simple_response(client_fd, "200 OK", "text/plain",
+                                 "ct=" + ct_hex + "&mac=" + std::string(mac_hex) + "\n");
+        } else {
+            send_simple_response(client_fd, "410 Gone", "text/plain", "pairing session gone\n");
+        }
+        return;
+    }
+
+    send_simple_response(client_fd, "404 Not Found", "text/plain", "Not Found\n");
 }
 
 void WifiShareServer::show_notice(std::string_view text) {
@@ -1088,6 +1432,11 @@ void WifiShareServer::handle_client(int client_fd) {
     if (qm != std::string_view::npos) {
         path_part = target.substr(0, qm);
         query_part = target.substr(qm + 1);
+    }
+
+    if (path_part == "/pair/start" || path_part == "/pair/poll") {
+        handle_pair_request(client_fd, method, path_part, query_part);
+        return;
     }
 
     const std::string q_key = extract_query_param(query_part, "key");
@@ -1601,7 +1950,7 @@ void WifiShareServer::draw_overlay(Canvas &c, bool offer_live) const {
     if (host_port_.starts_with("127.0.0.1:")) {
         c.text(8, 36, "NO WI-FI CONNECTION", palette::kMagenta);
         c.text(8, 56, "CONNECT TO WI-FI THEN PRESS W", palette::kPaper);
-        if (offer_live) c.text(8, 76, "L: LIVE VIEW", palette::kMint);
+        if (offer_live) c.text(8, 76, "L: LIVE   P: PAIR S3", palette::kMint);
         return;
     }
 
@@ -1633,8 +1982,62 @@ void WifiShareServer::draw_overlay(Canvas &c, bool offer_live) const {
     c.text(tx, 64, "SAME WI-FI LAN", palette::kMuted);
     c.text(tx, 80, "DOWNLOAD MEDIA", palette::kMuted);
     c.text(tx, 96, "UPLOAD .CUBE LUT", palette::kMint);
-    c.text(tx, 122, offer_live ? "L: LIVE VIEW" : "TOKEN PROTECTED", palette::kAmber);
+    c.text(tx, 122, offer_live ? "L:LIVE P:PAIR" : "TOKEN PROTECTED", palette::kAmber);
     c.text(tx, 140, "QR V" + std::to_string(qr_.version) + " " + std::to_string(qr_.size) + "X" + std::to_string(qr_.size), palette::kMuted);
+}
+
+void WifiShareServer::draw_pair_overlay(Canvas &c) const {
+    const PairSnapshot snap = pair_snapshot();
+    c.leatherette(0, 0, c.w, c.h);
+    c.brushed_silver(0, 0, c.w, 16);
+    c.rect(5, 5, 5, 5, palette::kLedGreen);
+    c.text(14, 4, "PAIR STICKS3", palette::kDarkText);
+    c.text3(c.w - 52u, 6, "ESC CANCEL", palette::kSilverEdge);
+
+    auto center_text = [&](uint32_t y, std::string_view txt, uint16_t col, uint32_t scale = 1u) {
+        const uint32_t w = Canvas::text_width(txt, scale);
+        c.text((c.w > w) ? (c.w - w) / 2u : 4u, y, txt, col, scale);
+    };
+
+    if (snap.phase == PairPhase::StartingAp) {
+        center_text(58, "STARTING PAIR HOTSPOT...", palette::kAmber);
+        center_text(82, "HOLD KEY2 ON STICKS3 TO PAIR", palette::kMuted);
+        return;
+    }
+    if (snap.phase == PairPhase::WaitingPeer) {
+        center_text(34, "WAITING FOR STICKS3...", palette::kMint);
+        if (!snap.pair_ap_ssid.empty()) {
+            center_text(58, snap.pair_ap_ssid, palette::kPaper);
+        }
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "TIMEOUT %dS", std::max(0, snap.seconds_left));
+        center_text(82, tbuf, palette::kAmber);
+        center_text(112, "POWER ON STICKS3 (OR HOLD K2)", palette::kMuted);
+        center_text(132, "AUTO-DISCOVERS NEARBY CAMERA", palette::kMuted);
+        return;
+    }
+    if (snap.phase == PairPhase::ConfirmCode) {
+        center_text(26, "MATCH CODE ON STICKS3", palette::kMint);
+        char cbuf[16];
+        std::snprintf(cbuf, sizeof(cbuf), "%04u", static_cast<unsigned>(snap.sas_code));
+        c.bevel_box(84, 44, 152, 46, palette::kBodyBlack, palette::kLedGreen, palette::kSilverEdge, true);
+        center_text(56, cbuf, palette::kLedGreen, 3u);
+        center_text(104, "ENTER: CONFIRM PAIR", palette::kPaper);
+        center_text(126, "ESC: REJECT & CANCEL", palette::kMuted);
+        return;
+    }
+    if (snap.phase == PairPhase::Approved) {
+        center_text(64, "SENDING CREDENTIALS...", palette::kMint);
+        return;
+    }
+    if (snap.phase == PairPhase::Done) {
+        center_text(58, "PAIRED!", palette::kLedGreen, 2u);
+        center_text(94, "STARTING DIRECT LIVE...", palette::kPaper);
+        return;
+    }
+    center_text(48, "PAIRING FAILED", palette::kMagenta);
+    center_text(74, snap.error.empty() ? "CHECK FILMBOX-DIRECT" : snap.error.substr(0, 44), palette::kPaper);
+    center_text(110, "PRESS ESC TO CLOSE", palette::kMuted);
 }
 
 }  // namespace fb
