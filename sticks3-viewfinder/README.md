@@ -43,3 +43,14 @@ pio run -e usb -t upload
 - `VF LEVEL ON|OFF|CAL` / `VF LEVEL AXES -y,+z,-x` — 水平仪开关、一键归零与自定义轴映射
 - `VF BRIGHT <15..255>` / `VF FPS <1..25>` / `VF CLEAN ON|OFF` — 亮度、帧率与纯净视图
 - `VF DIRECT <ssid> <psk>` — 仍保留串口手动写入兼容 [`tools/direct/pair.py`](../tools/direct/pair.py)
+
+## 预编译固件 / Prebuilt firmware
+
+成品烧录镜像见 GitHub Release **[sticks3-viewfinder-v1.0.0](https://github.com/DD-HIBIKI/filmbox/releases/tag/sticks3-viewfinder-v1.0.0)**：
+
+- `filmbox-sticks3-viewfinder-1.0.0_merged_8MB.bin` — 8 MB 整片镜像，esptool 烧 0x0（推荐）
+- `filmbox-sticks3-viewfinder-1.0.0_app_0x10000.bin` — 仅应用分区，烧 0x10000 / OTA
+
+```bash
+esptool.py --chip esp32s3 --port <PORT> write_flash 0x0 filmbox-sticks3-viewfinder-1.0.0_merged_8MB.bin
+```
