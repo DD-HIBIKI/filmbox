@@ -772,6 +772,8 @@ void WifiShareServer::stop() noexcept {
     if (live_.exchange(false)) log_event("LIVE", "stopped");
     shutter_.finish();
     live_token_.clear();
+    osd_ = {};
+    next_battery_check_ = {};
     latest_.reset();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -811,6 +813,15 @@ void WifiShareServer::serve_loop() {
 // UI thread only. The HTTP listener binds INADDR_ANY, so only multicast
 // membership and the displayed address need refreshing after Wi-Fi/DHCP changes.
 void WifiShareServer::refresh_network() {
+    const auto now = std::chrono::steady_clock::now();
+    if (live_ && now >= next_battery_check_) {
+        next_battery_check_ = now + std::chrono::seconds(30);
+        int pct = -1;
+        std::ifstream capacity("/sys/class/power_supply/bq27220-0/capacity");
+        if (!(capacity >> pct)) pct = -1;
+        std::lock_guard lock(mu_);
+        osd_.battery(pct);
+    }
     const auto ip = detect_lan_ip();
     update_direct(ip == "127.0.0.1" || ip == "10.77.53.1");
     const auto address = ip + ":" + std::to_string(bound_port_);
@@ -847,6 +858,11 @@ void WifiShareServer::enable_live(bool allow_direct) {
     allow_direct_ = allow_direct;
     if (allow_direct_) refresh_network();
     log_event("LIVE", "started " + host_port_);
+}
+
+void WifiShareServer::show_notice(std::string_view text) {
+    std::lock_guard lock(mu_);
+    osd_.show(text, std::chrono::steady_clock::now());
 }
 
 void WifiShareServer::publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr) {
@@ -972,6 +988,7 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
         if (!running_) return;
         auto frame = latest_;
         const auto sampled = steady_clock::now();
+        const auto osd = stream ? osd_.headers(sampled) : std::string{};
         lock.unlock();
         pollfd peer{fd, POLLRDHUP, 0};
         if (::poll(&peer, 1, 0) > 0 && peer.revents) return;
@@ -1006,7 +1023,7 @@ void WifiShareServer::send_live(int fd, bool stream, int fps, int quality, int r
             "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\n" + cookie;
         auto part = prefix + "Content-Type: image/jpeg\r\nContent-Length: " +
                     std::to_string(jpeg.size()) + "\r\nX-FilmBox-State: " +
-                    (shutter_.busy() ? "saving" : "ready") + "\r\n\r\n";
+                    (shutter_.busy() ? "saving" : "ready") + "\r\n" + osd + "\r\n";
         if (!send_all(fd, part.data(), part.size(), MSG_MORE, &running_) ||
             !send_all(fd, jpeg.data(), jpeg.size(), stream ? MSG_MORE : 0, &running_) ||
             !stream || !send_all(fd, "\r\n", 2, 0, &running_)) {

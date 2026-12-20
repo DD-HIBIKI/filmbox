@@ -47,6 +47,7 @@ public:
     // Draw crisp pixel-art QR + URL + instructions onto 320x170 RGB565 Canvas.
     void draw_overlay(Canvas &c, bool offer_live = false) const;
     void enable_live(bool allow_direct = false);
+    void show_notice(std::string_view text);
     int viewers() const noexcept { return viewers_.load(); }
     void publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr);
     bool capture_requested() const noexcept { return shutter_.requested(); }
@@ -72,6 +73,8 @@ private:
     std::atomic<int> viewers_{0};
     std::atomic<bool> live_{false};
     LiveShutter shutter_;
+    LiveOsd osd_;  // protected by mu_
+    std::chrono::steady_clock::time_point next_battery_check_{};
     std::string live_token_;  // immutable until both server threads have joined
     void dispatch_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);
     void send_live(int fd, bool stream, int fps, int quality, int rotate, const std::string &cookie);

@@ -43,16 +43,16 @@ def check(binary, home, wide):
             root = Path("/proc") / str(proc.pid)
             return tuple(len(list((root / sub).iterdir())) for sub in ("fd", "task"))
 
-        def frame(stream):
+        def frame(stream, *, get_notice=False):
             assert stream.readline() == b"--frame\r\n"
-            assert stream.readline().strip() == b"Content-Type: image/jpeg"
-            length = int(stream.readline().split(b":")[1])
-            assert stream.readline().strip() in (b"X-FilmBox-State: ready", b"X-FilmBox-State: saving")
-            assert stream.readline() == b"\r\n"
+            headers = http.client.parse_headers(stream)
+            assert headers["Content-Type"] == "image/jpeg"
+            assert headers["X-FilmBox-State"] in ("ready", "saving")
+            length = int(headers["Content-Length"])
             jpg = stream.read(length)
             assert jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
             assert stream.readline() == b"\r\n"
-            return jpg
+            return headers.get("X-FilmBox-Notice", "") if get_notice else jpg
 
         try:
             time.sleep(2)
@@ -64,11 +64,21 @@ def check(binary, home, wide):
             press(38)
             if "--controls-only" in sys.argv:
                 with request("/live.mjpg?fps=15") as stream:
-                    frame(stream)
+                    def expect(label):
+                        for _ in range(12):
+                            if frame(stream, get_notice=True) == label:
+                                return
+                        raise AssertionError(label)
+
+                    expect("")
                     press(25, .1)  # P
+                    expect("EV +0.3")
                     press(25, .1, value=2)  # EV autorepeat
+                    expect("EV +0.7")
                     press(48, .1)  # B, daylight
+                    expect("WB DAYLIGHT")
                     press(44, .1)  # Z, 1.5x
+                    expect("ZOOM 1.5X")
                     press(34, .1)  # G must not enter the gallery
                     for _ in range(24):
                         frame(stream)
@@ -76,11 +86,23 @@ def check(binary, home, wide):
                     assert abs(saved["ev"] - 2 / 3) < .01
                     assert saved["wb_mode"] == 1 and saved["zoom"] == 1.5
                     press(24, .1)  # O
+                    expect("EV +0.3")
                     for _ in range(24):
                         frame(stream)
                     saved = json.loads((token.parent / "settings.json").read_text())
                     assert abs(saved["ev"] - 1 / 3) < .01
-                    print("LIVE EV, repeat, WB, zoom, continuous MJPEG OK", wide)
+                    expect("")
+                    press(49, .1)  # N, reset
+                    expect("NORMAL")
+                    press(32, .1)  # D, first installed LUT
+                    for _ in range(12):
+                        label = frame(stream, get_notice=True)
+                        if label and label != "NORMAL":
+                            break
+                    assert label and label != "NORMAL"
+                    press(30, .1)  # A, back to normal
+                    expect("NORMAL")
+                    print("LIVE hints, expiry, EV repeat, WB, zoom, LUT and MJPEG OK", wide)
                 return
             pic = request("/live.jpg?key=" + secret, key="").read()
             h, w = struct.unpack_from(">HH", pic, pic.index(b"\xff\xc0") + 5)

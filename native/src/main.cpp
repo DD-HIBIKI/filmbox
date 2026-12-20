@@ -1659,7 +1659,9 @@ int main(int argc, char **argv) {
 
             // Reuse the normal preview controls below, including EV autorepeat.
             // Keep menus, mode changes and gallery transitions out of LIVE.
-            if (overlay == Overlay::LiveView && !is_ev_key && code != KEY_B && code != KEY_Z) {
+            const bool live_look = code == KEY_A || code == KEY_D || code == KEY_N ||
+                                   code == KEY_LEFT || code == KEY_RIGHT || code == KEY_COMMA || code == KEY_SLASH;
+            if (overlay == Overlay::LiveView && !is_ev_key && code != KEY_B && code != KEY_Z && !live_look) {
                 if (code == KEY_ESC || code == KEY_W || code == KEY_L || code == KEY_Q) {
                     close_wifi_share();
                     if (code == KEY_Q) g_quit = 1;
@@ -1968,6 +1970,7 @@ int main(int argc, char **argv) {
                 }
                 case KEY_N:
                     settings.filter = "NORMAL";
+                    if (overlay == Overlay::LiveView) wifi_server->show_notice("NORMAL");
                     mark_dirty();
                     play_dial();
                     set_status("LOOK: NORMAL", 2);
@@ -1997,6 +2000,8 @@ int main(int argc, char **argv) {
                         play_dial();
                     }
                     set_status("EV COMP: " + fb::format_ev_value(settings.ev) + " EV", 2);
+                    if (overlay == Overlay::LiveView)
+                        wifi_server->show_notice("EV " + fb::format_ev_value(settings.ev));
                     break;
                 }
                 case KEY_B: {
@@ -2007,6 +2012,8 @@ int main(int argc, char **argv) {
                     set_status(std::string("WHITE BAL: ") +
                                    fb::kWbModeNames[static_cast<size_t>(settings.wb_mode)],
                                2);
+                    if (overlay == Overlay::LiveView)
+                        wifi_server->show_notice(std::string("WB ") + fb::kWbModeNames[settings.wb_mode]);
                     break;
                 }
                 case KEY_U:
@@ -2075,6 +2082,7 @@ int main(int argc, char **argv) {
                     play_dial();
                     char zb[24];
                     std::snprintf(zb, sizeof(zb), "ZOOM %gX", settings.zoom);
+                    if (overlay == Overlay::LiveView) wifi_server->show_notice(zb);
                     set_status(zb, 2);
                     break;
                 }
@@ -2132,6 +2140,8 @@ int main(int argc, char **argv) {
                         mark_dirty();
                         play_dial();
                         set_status("LOOK: " + fb::format_filter_label(settings.filter), 2);
+                        if (overlay == Overlay::LiveView)
+                            wifi_server->show_notice(fb::format_filter_label(settings.filter));
                     }
                     break;
                 }

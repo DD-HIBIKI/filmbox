@@ -83,8 +83,9 @@ Update FilmBox and Sidekick. Either device can start first. They prefer the exis
 
 1. In FilmBox photo mode, press `W` then `L` to start LIVE.
 2. While Sidekick is idle, hold the joystick for 0.6 seconds. Discovery and reconnection are automatic. No QR scan, IP or key entry is needed.
-3. Press the front button to shoot or the side button to toggle the level. Hold the joystick again to return to Sidekick. Press `L` or `W` on the camera to stop LIVE.
-4. During LIVE, use `O/P` or `-/=` on the camera for EV (hold to repeat), `B` for white balance and `Z` for zoom. Leaving LIVE stops the hotspot and restores automatic Wi-Fi connection.
+3. Press the front button to shoot or the side button to toggle the level. Tap the joystick to hide or restore all overlays. Hold it for 0.6 seconds to return to Sidekick. Overlays are enabled each time you enter the viewfinder.
+4. On the camera, use `O/P` or `-/=` for EV (hold to repeat), `B` for white balance, `Z` for zoom, `A/D` to cycle film looks and `N` to restore NORMAL. With overlays enabled, the latest adjustment appears at the lower left for two seconds. The S3 shows its own battery level continuously and warns when the camera battery reaches 20% or less.
+5. Press `L` or `W` on the camera to stop LIVE. This stops the hotspot and restores automatic Wi-Fi connection.
 
 Allow mDNS and peer traffic for first discovery and address changes. StickS3 remembers the last working address and obtains a temporary key for each session. **Other devices that can discover LIVE on this LAN can also view and trigger the shutter.** The key expires when LIVE closes and grants no gallery or LUT management access.
 
