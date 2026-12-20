@@ -1,0 +1,13 @@
+[Unit]
+Description=FilmBox offline viewfinder activation
+
+[Socket]
+ListenStream=/run/filmbox-direct.sock
+SocketUser=pi
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

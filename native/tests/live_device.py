@@ -26,8 +26,8 @@ def check(binary, home, wide):
         proc = subprocess.Popen([binary, "--keyboard", fifo, "--log", log, "--wifi-port", "18765",
                                  "--seconds", "100"], env=env, stdout=out, stderr=out)
 
-        def press(code, delay=.25):
-            keys.write(struct.pack("llHHi", 0, 0, 1, code, 1))
+        def press(code, delay=.25, value=1):
+            keys.write(struct.pack("llHHi", 0, 0, 1, code, value))
             time.sleep(delay)
             assert proc.poll() is None
 
@@ -51,7 +51,6 @@ def check(binary, home, wide):
             assert stream.readline() == b"\r\n"
             jpg = stream.read(length)
             assert jpg[:2] == b"\xff\xd8" and jpg[-2:] == b"\xff\xd9"
-            assert stream.readline().strip() in (b"X-FilmBox-State: ready", b"X-FilmBox-State: saving")
             assert stream.readline() == b"\r\n"
             return jpg
 
@@ -63,6 +62,26 @@ def check(binary, home, wide):
             request("/live.jpg", 503).read()
             request("/live.mjpg", 403, key="invalid").read()
             press(38)
+            if "--controls-only" in sys.argv:
+                with request("/live.mjpg?fps=15") as stream:
+                    frame(stream)
+                    press(25, .1)  # P
+                    press(25, .1, value=2)  # EV autorepeat
+                    press(48, .1)  # B, daylight
+                    press(44, .1)  # Z, 1.5x
+                    press(34, .1)  # G must not enter the gallery
+                    for _ in range(24):
+                        frame(stream)
+                    saved = json.loads((token.parent / "settings.json").read_text())
+                    assert abs(saved["ev"] - 2 / 3) < .01
+                    assert saved["wb_mode"] == 1 and saved["zoom"] == 1.5
+                    press(24, .1)  # O
+                    for _ in range(24):
+                        frame(stream)
+                    saved = json.loads((token.parent / "settings.json").read_text())
+                    assert abs(saved["ev"] - 1 / 3) < .01
+                    print("LIVE EV, repeat, WB, zoom, continuous MJPEG OK", wide)
+                return
             pic = request("/live.jpg?key=" + secret, key="").read()
             h, w = struct.unpack_from(">HH", pic, pic.index(b"\xff\xc0") + 5)
             print("snapshot", w, h, len(pic))

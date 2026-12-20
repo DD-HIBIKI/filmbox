@@ -1628,7 +1628,7 @@ int main(int argc, char **argv) {
                                     code == KEY_KPMINUS || code == KEY_KPPLUS);
             if (value != 1 &&
                 !(value == 2 && (overlay == Overlay::LookPicker || overlay == Overlay::SettingsMenu || overlay == Overlay::Help) && is_nav) &&
-                !(value == 2 && overlay == Overlay::None && is_ev_key)) {
+                !(value == 2 && is_ev_key && (overlay == Overlay::None || overlay == Overlay::LiveView))) {
                 return;
             }
 
@@ -1657,7 +1657,9 @@ int main(int argc, char **argv) {
                 }
             }
 
-            if (overlay == Overlay::LiveView) {
+            // Reuse the normal preview controls below, including EV autorepeat.
+            // Keep menus, mode changes and gallery transitions out of LIVE.
+            if (overlay == Overlay::LiveView && !is_ev_key && code != KEY_B && code != KEY_Z) {
                 if (code == KEY_ESC || code == KEY_W || code == KEY_L || code == KEY_Q) {
                     close_wifi_share();
                     if (code == KEY_Q) g_quit = 1;
@@ -1671,7 +1673,7 @@ int main(int argc, char **argv) {
                     camera.resume_preview();
                     reset_preview_clocks();
                     overlay = Overlay::LiveView;
-                    wifi_server->enable_live();
+                    wifi_server->enable_live(/*allow_direct=*/true);
                 } else if (code == KEY_ESC || code == KEY_W || code == KEY_ENTER || code == KEY_BACKSPACE) {
                     close_wifi_share();
                 } else if (code == KEY_Q) {

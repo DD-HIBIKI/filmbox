@@ -46,7 +46,7 @@ public:
 
     // Draw crisp pixel-art QR + URL + instructions onto 320x170 RGB565 Canvas.
     void draw_overlay(Canvas &c, bool offer_live = false) const;
-    void enable_live();
+    void enable_live(bool allow_direct = false);
     int viewers() const noexcept { return viewers_.load(); }
     void publish(const uint8_t *pixels, uint32_t w, uint32_t h, bool bgr);
     bool capture_requested() const noexcept { return shutter_.requested(); }
@@ -94,6 +94,10 @@ private:
     QrCode qr_;
 
     int listen_fd_ = -1;
+    // UI thread only. An optional systemd socket holds the offline AP lease.
+    int direct_fd_ = -1;
+    bool allow_direct_ = false;
+    void update_direct(bool offline);
     std::atomic<bool> running_{false};
     std::atomic<bool> luts_changed_{false};
     std::thread thread_;

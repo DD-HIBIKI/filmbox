@@ -1,0 +1,20 @@
+[Unit]
+Description=FilmBox offline viewfinder AP
+After=NetworkManager.service
+Requires=NetworkManager.service
+
+[Service]
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=/usr/bin/python3 -I /usr/local/lib/filmbox/direct.py
+ExecStopPost=/usr/bin/python3 -I /usr/local/lib/filmbox/direct.py stop
+Environment=LC_ALL=C
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+TimeoutStopSec=18

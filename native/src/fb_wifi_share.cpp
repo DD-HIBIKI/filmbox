@@ -11,11 +11,13 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -423,6 +425,19 @@ bool save_bytes_atomic_0644(const std::filesystem::path &dst, const std::string 
 }  // namespace
 
 std::string detect_lan_ip() {
+    // The dedicated camera AP deliberately has no default route. Prefer
+    // wlan0 even when Ethernet or a VPN supplies the route to the internet.
+    ifaddrs *addresses = nullptr;
+    if (::getifaddrs(&addresses) == 0) {
+        char wifi[INET_ADDRSTRLEN]{};
+        for (auto *a = addresses; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || strcmp(a->ifa_name, "wlan0")) continue;
+            const auto *addr = reinterpret_cast<const sockaddr_in *>(a->ifa_addr);
+            if (::inet_ntop(AF_INET, &addr->sin_addr, wifi, sizeof(wifi))) break;
+        }
+        ::freeifaddrs(addresses);
+        if (*wifi) return wifi;
+    }
     int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (s < 0) return "127.0.0.1";
     sockaddr_in dst{};
@@ -743,6 +758,8 @@ bool WifiShareServer::start(std::string *err_out) {
 
 void WifiShareServer::stop() noexcept {
     if (!running_.exchange(false)) return;
+    allow_direct_ = false;
+    update_direct(false);
     stop_mdns();
     {
         std::lock_guard lock(mu_);
@@ -795,6 +812,7 @@ void WifiShareServer::serve_loop() {
 // membership and the displayed address need refreshing after Wi-Fi/DHCP changes.
 void WifiShareServer::refresh_network() {
     const auto ip = detect_lan_ip();
+    update_direct(ip == "127.0.0.1" || ip == "10.77.53.1");
     const auto address = ip + ":" + std::to_string(bound_port_);
     if (address == host_port_ && (mdns_running_ || ip == "127.0.0.1")) return;
     stop_mdns();
@@ -804,8 +822,30 @@ void WifiShareServer::refresh_network() {
     start_mdns();
 }
 
-void WifiShareServer::enable_live() {
+void WifiShareServer::update_direct(bool offline) {
+    // Never run NetworkManager or wait for association on the UI thread.
+    // Exiting LIVE or terminating the process releases the socket, even on a crash.
+    const bool want = allow_direct_ && offline;
+    if (direct_fd_ >= 0) {
+        pollfd pfd{direct_fd_, POLLIN | POLLRDHUP, 0};
+        if (want && ::poll(&pfd, 1, 0) <= 0) return;
+        ::close(direct_fd_);
+        direct_fd_ = -1;
+    }
+    if (!want) return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strcpy(addr.sun_path, "/run/filmbox-direct.sock");
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return;
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) direct_fd_ = fd;
+    else ::close(fd);
+}
+
+void WifiShareServer::enable_live(bool allow_direct) {
     live_ = true;
+    allow_direct_ = allow_direct;
+    if (allow_direct_) refresh_network();
     log_event("LIVE", "started " + host_port_);
 }
 
